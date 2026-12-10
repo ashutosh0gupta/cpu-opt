@@ -1,0 +1,1776 @@
+#!/usr/bin/env python3
+"""cpu-opt: find out which shared resource slows down parallel runs of a program,
+and run jobs pinned to cores in the placement that works best.
+
+  cpu-opt topo                       sockets, L3 caches, cores, and measurement caveats
+  cpu-opt sweep [options] -- CMD     run 1..N copies of CMD in several placements and
+                                     explain where the slowdown comes from
+  cpu-opt report DIR                 print the analysis of a saved sweep again
+  cpu-opt run --jobs FILE [options]  run a list of commands N at a time, each pinned
+
+No root needed. With access to hardware counters (perf, kernel.perf_event_paranoid <= 2)
+the report also shows IPC, LLC misses and an estimate of memory traffic.
+"""
+import argparse
+import json
+import math
+import os
+import re
+import shlex
+import shutil
+import signal
+import statistics
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+from collections import defaultdict
+
+SYSROOT = os.environ.get("CPU_OPT_SYSROOT", "").rstrip("/")   # a fake /sys + /proc tree, for testing
+SYS_CPU = SYSROOT + "/sys/devices/system/cpu"
+SYS_NODE = SYSROOT + "/sys/devices/system/node"
+THREAD_VARS = ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS",
+               "NUMEXPR_NUM_THREADS", "VECLIB_MAXIMUM_THREADS", "BLIS_NUM_THREADS")
+PERF_EVENTS = ("task-clock", "cycles", "instructions", "cache-references", "cache-misses")
+WRAPPER_COMMS = ("sh", "dash", "bash", "perf")
+LAYOUTS = ("packed", "spread", "os")
+SYS_PCI = SYSROOT + "/sys/bus/pci/devices"
+PCI_VENDORS = {"0x10de": "NVIDIA", "0x1002": "AMD", "0x8086": "Intel"}
+BMC_VENDORS = {"0x1a03", "0x102b"}     # ASPEED / Matrox management graphics, not accelerators
+SIGNIFICANT = 1.03      # factors below this are treated as noise
+
+
+# ----------------------------------------------------------------------------- helpers
+
+def read(path, default=None):
+    try:
+        with open(path) as f:
+            return f.read().strip()
+    except OSError:
+        return default
+
+
+def parse_cpulist(text):
+    cpus = set()
+    for part in text.split(","):
+        part = part.strip()
+        if not part:
+            continue
+        if "-" in part:
+            a, b = part.split("-")
+            cpus.update(range(int(a), int(b) + 1))
+        else:
+            cpus.add(int(part))
+    return cpus
+
+
+def fmt_cpulist(cpus):
+    cpus = sorted(cpus)
+    out, i = [], 0
+    while i < len(cpus):
+        j = i
+        while j + 1 < len(cpus) and cpus[j + 1] == cpus[j] + 1:
+            j += 1
+        out.append(str(cpus[i]) if i == j else f"{cpus[i]}-{cpus[j]}")
+        i = j + 1
+    return ",".join(out)
+
+
+def mean(values):
+    values = [v for v in values if v is not None]
+    return statistics.mean(values) if values else None
+
+
+def exit_code(status):
+    if os.WIFEXITED(status):
+        return os.WEXITSTATUS(status)
+    if os.WIFSIGNALED(status):
+        return -os.WTERMSIG(status)
+    return -1
+
+
+def expand(cmd, **values):
+    """Replace only the known placeholders, so shell/awk braces stay intact."""
+    for key, value in values.items():
+        cmd = cmd.replace("{" + key + "}", str(value))
+    return cmd
+
+
+def kill_groups(pids):
+    for sig in (signal.SIGTERM, signal.SIGKILL):
+        alive = False
+        for pid in pids:
+            try:
+                os.killpg(pid, sig)
+                alive = True
+            except (ProcessLookupError, PermissionError):
+                pass
+        if not alive:
+            return
+        time.sleep(0.5)
+
+
+# ----------------------------------------------------------------------------- topology
+
+class Topology:
+    def __init__(self):
+        self.cpus = sorted(parse_cpulist(read(f"{SYS_CPU}/online", "")) if SYSROOT
+                           else os.sched_getaffinity(0))
+        self.socket, self.core_key, l3 = {}, {}, {}
+        for c in self.cpus:
+            base = f"{SYS_CPU}/cpu{c}/topology"
+            s = int(read(f"{base}/physical_package_id", "0"))
+            self.socket[c] = s
+            self.core_key[c] = (s, int(read(f"{base}/core_id", str(c))))
+            l3[c] = self._l3_of(c)
+        cores = defaultdict(list)
+        for c in self.cpus:
+            cores[self.core_key[c]].append(c)
+        self.cores = {k: sorted(v) for k, v in cores.items()}
+        domains = defaultdict(list)
+        for c in self.cpus:
+            domains[l3[c]].append(c)
+        self.domains = sorted((sorted(v) for v in domains.values()),
+                              key=lambda d: (self.socket[d[0]], d[0]))
+        self.sockets = sorted(set(self.socket.values()))
+        self.smt = any(len(v) > 1 for v in self.cores.values())
+        self.numa = {}
+        node_dir = SYS_NODE
+        for name in sorted(os.listdir(node_dir)) if os.path.isdir(node_dir) else []:
+            if name.startswith("node") and name[4:].isdigit():
+                self.numa[int(name[4:])] = parse_cpulist(read(f"{node_dir}/{name}/cpulist", ""))
+        self.model = ""
+        for line in (read(f"{SYSROOT}/proc/cpuinfo", "") or "").splitlines():
+            if line.startswith("model name"):
+                self.model = line.split(":", 1)[1].strip()
+                break
+
+    def _l3_of(self, c):
+        base = f"{SYS_CPU}/cpu{c}/cache"
+        try:
+            indexes = sorted(os.listdir(base))
+        except OSError:
+            indexes = []
+        for idx in indexes:
+            if read(f"{base}/{idx}/level") == "3":
+                shared = read(f"{base}/{idx}/shared_cpu_list")
+                if shared:
+                    return frozenset(parse_cpulist(shared))
+        return ("socket", self.socket[c])
+
+    def domain_of(self, c):
+        return next(i for i, d in enumerate(self.domains) if c in d)
+
+    def spans(self, slot):
+        """Number of L3 domains a CPU set touches (>1: a job's threads talk across caches/sockets)."""
+        return len({self.domain_of(c) for c in slot}) if slot else 1
+
+    def fit(self, k):
+        """How many k-core jobs fit without any of them spanning two L3 domains."""
+        return sum(sum(1 for c in d if self.is_primary(c)) // k for d in self.domains)
+
+    def is_primary(self, c):
+        return self.cores[self.core_key[c]][0] == c
+
+    def physical_cores(self):
+        return len(self.cores)
+
+    def _domain_queues(self):
+        # one physical core (first hardware thread) before any SMT sibling
+        return [[c for c in d if self.is_primary(c)] + [c for c in d if not self.is_primary(c)]
+                for d in self.domains]
+
+    def slots(self, n, k, layout):
+        """n CPU sets of k CPUs each. Wraps around (oversubscribes) if there are too few CPUs."""
+        if layout == "os":
+            return [None] * n
+        if layout == "packed":
+            # fill domains in order, but start a slot in the next domain rather than split it
+            result, queues = [], self._domain_queues()
+            for _ in range(n):
+                if not any(queues):
+                    queues = self._domain_queues()
+                d = next((j for j, q in enumerate(queues) if len(q) >= k), None)
+                if d is not None:
+                    slot = queues[d][:k]
+                    del queues[d][:k]
+                else:                       # no domain has room: take what is left, in order
+                    slot = []
+                    while len(slot) < k:
+                        if not any(queues):
+                            queues = self._domain_queues()
+                        q = next(q for q in queues if q)
+                        slot.append(q.pop(0))
+                result.append(slot)
+            return result
+        # spread: every slot goes to the socket with the most free CPUs, and within it to the L3
+        # domain with the most free CPUs, so load, memory bandwidth and cache pressure stay balanced.
+        # A slot's own CPUs stay together in one domain.
+        queues = self._domain_queues()
+        result = []
+        for _ in range(n):
+            slot = []
+            while len(slot) < k:
+                if not any(queues):
+                    queues = self._domain_queues()
+                sock_free = defaultdict(int)
+                for j, q in enumerate(queues):
+                    sock_free[self.socket[self.domains[j][0]]] += len(q)
+                d = max(range(len(queues)), key=lambda j: (sock_free[self.socket[self.domains[j][0]]],
+                                                          len(queues[j]), -j))
+                take = queues[d][:k - len(slot)]
+                del queues[d][:len(take)]
+                slot += take
+            result.append(slot)
+        return result
+
+    def describe(self):
+        return {
+            "model": self.model,
+            "cpus": fmt_cpulist(self.cpus),
+            "sockets": len(self.sockets),
+            "physical_cores": self.physical_cores(),
+            "smt": self.smt,
+            "l3_domains": [fmt_cpulist(d) for d in self.domains],
+            "numa_nodes": {str(k): fmt_cpulist(v) for k, v in self.numa.items()},
+            "gpus": detect_gpus(self),
+        }
+
+
+def environment_warnings(topo):
+    warnings = []
+    if len(topo.numa) == 1 and len(topo.sockets) > 1:
+        warnings.append(f"{len(topo.sockets)} sockets but only 1 NUMA node: the BIOS probably interleaves "
+                        "memory across sockets (\"node interleaving\"), so about half of all memory "
+                        "accesses cross the inter-socket link. Turning it off in the BIOS gives "
+                        "local memory per socket.")
+    gov = read(f"{SYS_CPU}/cpu0/cpufreq/scaling_governor")
+    if gov and gov != "performance":
+        warnings.append(f"CPU frequency governor is '{gov}': clock speed varies with load, so short "
+                        "runs are noisy. 'performance' gives steadier numbers (needs root).")
+    no_turbo = read(f"{SYS_CPU}/intel_pstate/no_turbo")
+    boost = read(f"{SYS_CPU}/cpufreq/boost")
+    if no_turbo == "0" or boost == "1":
+        warnings.append("Turbo is on: one busy core runs faster than many busy cores. The report "
+                        "shows this separately as 'clock frequency'.")
+    busy = busy_cpus()
+    if busy >= 1.0:
+        warnings.append(f"The machine is not idle (about {busy:.1f} CPUs busy with other work); that will "
+                        "distort the measurements.")
+    return warnings
+
+
+# ----------------------------------------------------------------------------- perf
+
+def parse_perf(path):
+    values = {}
+    try:
+        with open(path) as f:
+            lines = f.readlines()
+    except OSError:
+        return values
+    for line in lines:
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        parts = line.split(",")
+        if len(parts) < 3:
+            continue
+        try:
+            values[parts[2].split(":")[0]] = float(parts[0])
+        except ValueError:
+            pass        # <not counted> / <not supported>
+    return values
+
+
+def perf_check(extra=()):
+    """Return (event list, None) if perf can count here, else (None, reason)."""
+    if not shutil.which("perf"):
+        return None, "perf is not installed"
+    events = list(PERF_EVENTS) + list(extra)
+    for suffix in ("", ":u"):
+        evs = [e if e == "task-clock" or ":" in e else e + suffix for e in events]
+        fd, path = tempfile.mkstemp(prefix="cpu-opt-perf.")
+        os.close(fd)
+        try:
+            r = subprocess.run(["perf", "stat", "-x,", "-o", path, "-e", ",".join(evs), "--", "true"],
+                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            vals = parse_perf(path)
+        finally:
+            os.unlink(path)
+        if r.returncode == 0 and vals.get("cycles") and vals.get("instructions"):
+            return evs, None
+    paranoid = read("/proc/sys/kernel/perf_event_paranoid", "?")
+    return None, (f"hardware counters are not available to this user (kernel.perf_event_paranoid="
+                  f"{paranoid}); an admin can run: sudo sysctl kernel.perf_event_paranoid=1")
+
+
+# ----------------------------------------------------------------------------- sampling
+
+def read_cpu_times():
+    times = {}
+    for line in (read("/proc/stat", "") or "").splitlines():
+        if line.startswith("cpu") and line[3:4].isdigit():
+            parts = line.split()
+            times[int(parts[0][3:])] = [int(x) for x in parts[1:9]]
+    return times
+
+
+def busy_cpus(interval=0.5):
+    """How many CPUs' worth of work is running right now (load average lags by minutes)."""
+    a = read_cpu_times()
+    time.sleep(interval)
+    b = read_cpu_times()
+    busy = 0.0
+    for c in a:
+        if c in b:
+            total = sum(b[c]) - sum(a[c])
+            idle = (b[c][3] + b[c][4]) - (a[c][3] + a[c][4])
+            busy += (total - idle) / total if total > 0 else 0.0
+    return busy
+
+
+def read_freqs_khz(cpus):
+    freqs = {}
+    for c in cpus:
+        v = read(f"{SYS_CPU}/cpu{c}/cpufreq/scaling_cur_freq")
+        if v and v.isdigit():
+            freqs[c] = int(v)
+    if len(freqs) < len(cpus):
+        cpu = None
+        for line in (read("/proc/cpuinfo", "") or "").splitlines():
+            if line.startswith("processor"):
+                cpu = int(line.split(":")[1])
+            elif line.startswith("cpu MHz") and cpu in cpus and cpu not in freqs:
+                freqs[cpu] = int(float(line.split(":")[1]) * 1000)
+    return freqs
+
+
+def process_table():
+    table = {}
+    for d in os.listdir("/proc"):
+        if not d.isdigit():
+            continue
+        stat = read(f"/proc/{d}/stat")
+        if not stat:
+            continue
+        lp, rp = stat.find("("), stat.rfind(")")
+        f = stat[rp + 2:].split()
+        try:
+            table[int(d)] = (stat[lp + 1:rp], int(f[1]), int(f[17]))   # comm, ppid, num_threads
+        except (IndexError, ValueError):
+            pass
+    return table
+
+
+def count_threads(roots):
+    table = process_table()
+    children = defaultdict(list)
+    for pid, (_, ppid, _) in table.items():
+        children[ppid].append(pid)
+    total, stack, seen = 0, list(roots), set()
+    while stack:
+        pid = stack.pop()
+        if pid in seen or pid not in table:
+            continue
+        seen.add(pid)
+        comm, _, threads = table[pid]
+        if comm not in WRAPPER_COMMS:
+            total += threads
+        stack.extend(children[pid])
+    return total
+
+
+class Sampler(threading.Thread):
+    """Samples frequency (weighted by how busy each CPU was), run queue and thread counts."""
+
+    def __init__(self, cpus, roots, interval=0.25):
+        super().__init__(daemon=True)
+        self.cpus, self.roots, self.interval = sorted(cpus), list(roots), interval
+        self.stopped = threading.Event()
+        self.freq_weighted = self.busy_weight = 0.0
+        self.runnable, self.max_threads = [], 0
+
+    def run(self):
+        prev = read_cpu_times()
+        while not self.stopped.wait(self.interval):
+            cur, freqs = read_cpu_times(), read_freqs_khz(self.cpus)
+            for c in self.cpus:
+                if c in cur and c in prev and c in freqs:
+                    total = sum(cur[c]) - sum(prev[c])
+                    idle = (cur[c][3] + cur[c][4]) - (prev[c][3] + prev[c][4])
+                    busy = (total - idle) / total if total > 0 else 0.0
+                    self.freq_weighted += freqs[c] * busy
+                    self.busy_weight += busy
+            prev = cur
+            load = read("/proc/loadavg")
+            if load:
+                self.runnable.append(max(0, int(load.split()[3].split("/")[0]) - 1))
+            if self.roots:
+                self.max_threads = max(self.max_threads, count_threads(self.roots))
+
+    def stop(self):
+        self.stopped.set()
+        self.join()
+
+    def freq_ghz(self):
+        return self.freq_weighted / self.busy_weight / 1e6 if self.busy_weight > 0.5 else None
+
+
+def system_snapshot():
+    snap = {"t": time.monotonic()}
+    for res in ("cpu", "io", "memory"):
+        for line in (read(f"/proc/pressure/{res}", "") or "").splitlines():
+            snap[f"psi_{res}_{line.split()[0]}"] = int(line.rsplit("total=", 1)[1])
+    for line in (read("/proc/vmstat", "") or "").splitlines():
+        key, _, value = line.partition(" ")
+        if key in ("pswpin", "pswpout"):
+            snap[key] = int(value)
+    first = (read("/proc/stat", "") or "").splitlines()[0].split()
+    fields = [int(x) for x in first[1:9]]
+    snap["cpu_total"], snap["cpu_iowait"] = sum(fields), fields[4]
+    return snap
+
+
+def system_delta(before, after):
+    dt = after["t"] - before["t"]
+    out = {}
+    for key in before:
+        if key.startswith("psi_") and key in after:
+            out[key] = (after[key] - before[key]) / (dt * 1e6)      # fraction of wall time
+    out["swap_pages"] = sum(after.get(k, 0) - before.get(k, 0) for k in ("pswpin", "pswpout"))
+    total = after["cpu_total"] - before["cpu_total"]
+    out["iowait_frac"] = (after["cpu_iowait"] - before["cpu_iowait"]) / total if total else 0.0
+    return out
+
+
+# ----------------------------------------------------------------------------- running
+
+def thread_env(k, enabled):
+    env = dict(os.environ)
+    if enabled:
+        for var in THREAD_VARS:
+            env[var] = str(k)
+    return env
+
+
+def spawn(argv, cpus, env, stdout, stderr):
+    return subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=stdout, stderr=stderr, env=env,
+                            start_new_session=True,
+                            preexec_fn=(lambda: os.sched_setaffinity(0, cpus)) if cpus else None)
+
+
+def run_batch(cmd, slots, k, args, perf_events, out_dir, tag, topo):
+    n = len(slots)
+    env = thread_env(k, args.thread_env)
+    procs = {}
+    before = system_snapshot()
+    try:
+        for i, cpus in enumerate(slots):
+            argv = ["/bin/sh", "-c", expand(cmd, i=i, n=n, k=k, cpus=fmt_cpulist(cpus or topo.cpus))]
+            perf_file = None
+            if perf_events:
+                perf_file = os.path.join(out_dir, "perf", f"{tag}_{i}.csv")
+                argv = ["perf", "stat", "-x,", "-o", perf_file, "-e", ",".join(perf_events), "--"] + argv
+            with open(os.path.join(out_dir, "logs", f"{tag}_{i}.err"), "w") as err:
+                out = open(os.path.join(out_dir, "logs", f"{tag}_{i}.out"), "w") \
+                    if args.keep_output else subprocess.DEVNULL
+                p = spawn(argv, cpus, env, out, err)
+                if out is not subprocess.DEVNULL:
+                    out.close()
+            procs[p.pid] = {"i": i, "cpus": cpus, "start": time.monotonic(), "perf": perf_file, "p": p}
+        # started after the launches: preexec_fn is not safe while other threads run
+        watched = sorted({c for s in slots if s for c in s}) or topo.cpus
+        sampler = Sampler(watched, list(procs))
+        sampler.start()
+        try:
+            instances = wait_all(procs, args.timeout)
+        finally:
+            sampler.stop()
+    finally:
+        kill_groups([pid for pid, info in procs.items() if "end" not in info])
+    after = system_snapshot()
+    batch = {
+        "tag": tag, "n": n, "k": k, "slots": [fmt_cpulist(s) if s else None for s in slots],
+        "instances": instances, "freq_ghz_sampled": sampler.freq_ghz(),
+        "max_threads": sampler.max_threads,
+        "runnable_mean": mean(sampler.runnable), "runnable_max": max(sampler.runnable, default=None),
+        "cpus_used": len(watched),
+    }
+    batch.update(system_delta(before, after))
+    return batch
+
+
+def wait_all(procs, timeout):
+    """Blocks in wait4 (no polling, so cpu-opt itself does not compete for the CPUs)."""
+    remaining = set(procs)
+
+    def on_timeout():
+        print(f"  timeout after {timeout}s, killing {len(remaining)} process(es)")
+        kill_groups(list(remaining))
+    timer = threading.Timer(timeout, on_timeout) if timeout else None
+    if timer:
+        timer.daemon = True
+        timer.start()
+    try:
+        return _reap(procs, remaining)
+    finally:
+        if timer:
+            timer.cancel()
+
+
+def _reap(procs, remaining):
+    while remaining:
+        pid, status, ru = os.wait4(-1, 0)
+        if pid not in procs:
+            continue
+        info = procs[pid]
+        info["end"] = time.monotonic()
+        info["p"].returncode = exit_code(status)
+        info["record"] = {
+            "i": info["i"], "cpus": fmt_cpulist(info["cpus"]) if info["cpus"] else None,
+            "wall": info["end"] - info["start"], "cpu": ru.ru_utime + ru.ru_stime,
+            "utime": ru.ru_utime, "stime": ru.ru_stime, "maxrss_kb": ru.ru_maxrss,
+            "nvcsw": ru.ru_nvcsw, "nivcsw": ru.ru_nivcsw, "majflt": ru.ru_majflt,
+            "inblock": ru.ru_inblock, "oublock": ru.ru_oublock, "rc": exit_code(status),
+            "perf": parse_perf(info["perf"]) if info["perf"] else {},
+        }
+        remaining.discard(pid)
+    return [procs[pid]["record"] for pid in sorted(procs, key=lambda p: procs[p]["i"])]
+
+
+def default_counts(topo, k, compact=False):
+    maxn = max(1, topo.physical_cores() // k)
+    if compact:     # several job sizes: alone, one socket's worth, everything that fits, all cores
+        per_socket = max(1, min(sum(1 for c in topo.cpus if topo.socket[c] == s and topo.is_primary(c))
+                                for s in topo.sockets) // k)
+        return sorted({1, min(per_socket, maxn), max(1, min(topo.fit(k), maxn)), maxn})
+    counts = {1, maxn}
+    p = 2
+    while p < maxn:
+        counts.add(p)
+        p *= 2
+    per_domain = min(sum(1 for c in d if topo.is_primary(c)) for d in topo.domains) // k
+    if 1 <= per_domain <= maxn:
+        counts.add(per_domain)
+    if topo.smt:
+        counts.add(len(topo.cpus) // k)
+    return sorted(counts)
+
+
+def save(path, data):
+    tmp = path + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump(data, f, indent=1)
+    os.replace(tmp, path)
+
+
+def cmd_sweep(args):
+    if not args.command:
+        sys.exit("cpu-opt sweep: give the command after --, e.g. cpu-opt sweep -- ./myjob input.dat")
+    cmd = " ".join(args.command) if len(args.command) > 1 else args.command[0]
+    topo = Topology()
+    try:
+        ks = sorted(parse_cpulist(str(args.cores_per_job)))
+    except ValueError:
+        sys.exit(f"--cores-per-job: expected numbers like 4 or 1,2,4,10, got '{args.cores_per_job}'")
+    if not ks or ks[0] < 1 or ks[-1] > len(topo.cpus):
+        sys.exit(f"--cores-per-job must be between 1 and {len(topo.cpus)}")
+    counts_for = {}
+    for k in ks:
+        maxn = max(1, len(topo.cpus) // k)
+        if args.counts:
+            counts_for[k] = sorted(n for n in parse_cpulist(args.counts) if len(ks) == 1 or n <= maxn)
+        else:
+            counts_for[k] = default_counts(topo, k, compact=len(ks) > 1)
+    layouts = [l.strip() for l in args.layouts.split(",") if l.strip()]
+    for l in layouts:
+        if l not in LAYOUTS:
+            sys.exit(f"unknown layout '{l}' (choose from {', '.join(LAYOUTS)})")
+
+    perf_events, perf_reason = (None, "disabled with --no-perf") if args.no_perf else \
+        perf_check([e for e in args.perf_events.split(",") if e] if args.perf_events else ())
+    out_dir = args.out or os.path.join("cpu-opt-results", time.strftime("%Y%m%d-%H%M%S"))
+    for sub in ("logs", "perf"):
+        os.makedirs(os.path.join(out_dir, sub), exist_ok=True)
+    results_path = os.path.join(out_dir, "results.json")
+
+    plan, identical = [], []
+    for rep in range(args.repeat):
+        for k in ks:
+            plan.append((k, "packed" if "packed" in layouts or "spread" in layouts else layouts[0], 1, rep))
+            for n in counts_for[k]:
+                if n == 1:
+                    continue
+                seen = {}
+                for layout in layouts:
+                    slots = topo.slots(n, k, layout)
+                    key = None if layout == "os" else frozenset(frozenset(sl) for sl in slots)
+                    if key is not None and key in seen:
+                        if rep == 0:
+                            identical.append({"k": k, "n": n, "layout": layout, "same_as": seen[key]})
+                        continue
+                    seen[key] = layout
+                    plan.append((k, layout, n, rep))
+
+    print(f"cpu-opt sweep: {cmd}")
+    print(f"  machine : {topo.model}; {len(topo.sockets)} socket(s), {topo.physical_cores()} cores, "
+          f"{len(topo.domains)} L3 domain(s)")
+    if len(ks) == 1:
+        print(f"  plan    : {len(plan)} runs, copies {fmt_counts(counts_for[ks[0]])}, layouts {', '.join(layouts)}, "
+              f"{ks[0]} core(s) per copy")
+    else:
+        print(f"  plan    : {len(plan)} runs, layouts {', '.join(layouts)}; per job size: "
+              + "; ".join(f"{k} core(s) × copies {fmt_counts(counts_for[k])}" for k in ks))
+    if identical:
+        print("  skipped : " + "; ".join(
+            f"{x['layout']} at {x['n']} copies" + (f" × {plural(x['k'], 'core')}" if len(ks) > 1 else "")
+            for x in identical) + f" — same cores as {identical[0]['same_as']}, not run twice")
+    for k in ks:
+        over = [n for n in counts_for[k] if n > topo.fit(k) and n * k <= topo.physical_cores()]
+        if over and k > 1:
+            print(f"  split   : with {k} cores per copy only {topo.fit(k)} copies fit inside one L3 group each; "
+                  f"in runs of {fmt_counts(over)} copies some copies span two groups")
+    print(f"  counters: {'perf (' + ','.join(perf_events) + ')' if perf_events else 'none — ' + perf_reason}")
+    if args.thread_env:
+        print(f"  threads : {'/'.join(v for v in THREAD_VARS[:3])}/... set to the cores per copy "
+              "(disable with --no-thread-env)")
+    warnings = environment_warnings(topo)
+    for w in warnings:
+        print(f"  note    : {w}")
+    print(f"  results : {results_path}\n")
+
+    data = {"version": 1, "command": cmd, "cores_per_job": ks, "layouts": layouts, "identical": identical,
+            "topology": topo.describe(), "perf_events": perf_events, "perf_reason": perf_reason,
+            "warnings": warnings, "started": time.strftime("%Y-%m-%d %H:%M:%S"),
+            "batches": []}
+    baseline_wall = {}
+    try:
+        for idx, (k, layout, n, rep) in enumerate(plan, 1):
+            slots = topo.slots(n, k, layout)
+            tag = f"{layout}_k{k}_n{n}_r{rep}"
+            batch = run_batch(cmd, slots, k, args, perf_events, out_dir, tag, topo)
+            batch.update(layout="baseline" if n == 1 else layout, rep=rep,
+                         split_slots=sum(1 for sl in slots if topo.spans(sl) > 1))
+            data["batches"].append(batch)
+            save(results_path, data)
+            walls = [x["wall"] for x in batch["instances"] if x["rc"] == 0] or [0.0]
+            bad = [x for x in batch["instances"] if x["rc"] != 0]
+            failed = len(bad)
+            if n == 1 and failed:
+                print(f"  The command failed when run alone (exit code {bad[0]['rc']}):")
+                for line in first_error_lines(out_dir, tag, bad[0]["i"], 5):
+                    print(f"    {line}")
+                print(f"  Fix the command first. It runs with /bin/sh in the current folder ({os.getcwd()}).")
+                sys.exit(1)
+            if n == 1 and k not in baseline_wall:
+                baseline_wall[k] = walls[0]
+            slow = f"×{statistics.mean(walls) / baseline_wall[k]:.2f}" if baseline_wall.get(k) else ""
+            freq = batch_freq(batch)
+            problem = ""
+            if failed:
+                err = (first_error_lines(out_dir, tag, bad[0]["i"], 1) or ["(no error output)"])[0]
+                problem = f"  {failed} FAILED, exit code {bad[0]['rc']}: {err}"
+            ktxt = f"k={k:<3}" if len(ks) > 1 else ""
+            print(f"  [{idx:>2}/{len(plan)}] {ktxt}{batch['layout']:<8} n={n:<3} mean wall {statistics.mean(walls):7.2f}s "
+                  f"{slow:>6}  {f'{freq:.2f} GHz' if freq else '':>9}"
+                  f"{problem}")
+            if args.cooldown and idx < len(plan):
+                time.sleep(args.cooldown)
+    except KeyboardInterrupt:
+        print("\ninterrupted; analysing the runs completed so far\n")
+    data["finished"] = time.strftime("%Y-%m-%d %H:%M:%S")
+    save(results_path, data)
+    print()
+    print_report(data)
+
+
+def first_error_lines(out_dir, tag, i, count):
+    text = read(os.path.join(out_dir, "logs", f"{tag}_{i}.err"), "") or ""
+    return [line[:150] for line in text.splitlines() if line.strip()][-count:]
+
+
+def fmt_counts(counts):
+    return ",".join(str(c) for c in counts)
+
+
+# ----------------------------------------------------------------------------- analysis
+
+def batch_freq(batch):
+    """Mean clock (GHz) while the jobs ran: from perf if it counted kernel time too, else sampled."""
+    vals = []
+    for x in batch["instances"]:
+        p = x.get("perf") or {}
+        if p.get("cycles") and p.get("task-clock"):
+            vals.append(p["cycles"] / (p["task-clock"] * 1e6))
+    if vals and not any(x["cpu"] and x["stime"] > 0.1 * x["cpu"] for x in batch["instances"]):
+        return statistics.mean(vals)
+    return batch.get("freq_ghz_sampled")
+
+
+def summarize(batches, identical=()):
+    groups = defaultdict(list)
+    for b in batches:
+        groups[(b["layout"], b["n"], b["k"])].append(b)
+    rows = []
+    for (layout, n, k), bs in groups.items():
+        inst = [x for b in bs for x in b["instances"]]
+        ok = [x for x in inst if x["rc"] == 0]
+        if not ok:
+            rows.append({"layout": layout, "n": n, "k": k, "ok": False})
+            continue
+        perf = [x["perf"] for x in ok if x.get("perf")]
+        wall = mean(x["wall"] for x in ok)
+        row = {
+            "layout": layout, "n": n, "k": bs[0]["k"], "runs": len(bs), "ok": True,
+            "failed": sum(1 for x in inst if x["rc"] != 0),
+            "slots": bs[0]["slots"], "wall": wall,
+            "wall_spread": (max(x["wall"] for x in ok) - min(x["wall"] for x in ok)) / wall if wall else 0,
+            "makespan": mean(max(x["wall"] for x in b["instances"]) for b in bs),
+            "cpu": mean(x["cpu"] for x in ok),
+            "wall_per_cpu": mean(x["wall"] / x["cpu"] for x in ok if x["cpu"] > 0),
+            "sys_frac": mean(x["stime"] / x["cpu"] for x in ok if x["cpu"] > 0),
+            "freq": mean(batch_freq(b) for b in bs),
+            "ipc": mean(p["instructions"] / p["cycles"] for p in perf
+                        if p.get("cycles") and p.get("instructions")),
+            "mpki": mean(1000 * p["cache-misses"] / p["instructions"] for p in perf
+                         if p.get("cache-misses") is not None and p.get("instructions")),
+            "miss_ratio": mean(p["cache-misses"] / p["cache-references"] for p in perf
+                               if p.get("cache-references") and p.get("cache-misses") is not None),
+            "dram_gbs": mean(sum(x["perf"].get("cache-misses", 0) * 64 for x in b["instances"] if x.get("perf"))
+                             / max(x["wall"] for x in b["instances"]) / 1e9 for b in bs) if perf else None,
+            "invcs_rate": mean(x["nivcsw"] / x["wall"] for x in ok if x["wall"] > 0),
+            "vcs_rate": mean(x["nvcsw"] / x["wall"] for x in ok if x["wall"] > 0),
+            "maxrss_mb": max(x["maxrss_kb"] for x in ok) / 1024,
+            "iowait": mean(b["iowait_frac"] for b in bs),
+            "psi_io": mean(b.get("psi_io_some") for b in bs),
+            "psi_mem": mean(b.get("psi_memory_some") for b in bs),
+            "psi_cpu": mean(b.get("psi_cpu_some") for b in bs),
+            "swap_pages": sum(b["swap_pages"] for b in bs),
+            "max_threads": max(b["max_threads"] for b in bs),
+            "split": max(b.get("split_slots", 0) for b in bs),
+            "busy_cores": mean(x["cpu"] / x["wall"] for x in ok if x["wall"] > 0),
+            "cpus_used": bs[0].get("cpus_used"),
+        }
+        row["throughput"] = n / wall * 60 if wall else None
+        rows.append(row)
+    order = {"baseline": 0, "packed": 1, "spread": 2, "os": 3}
+    for x in identical:
+        src = next((r for r in rows if r["k"] == x["k"] and r["n"] == x["n"] and r["layout"] == x["same_as"]), None)
+        if src and src["ok"]:
+            rows.append(dict(src, layout=x["layout"], same_as=x["same_as"]))
+    rows.sort(key=lambda r: (r["k"], r["n"], order.get(r["layout"], 9)))
+    return [r for r in rows if r["ok"]]
+
+
+def decompose(row, base):
+    """slowdown S = F (clock) × M (cycles per unit of work) × W (time not on a CPU)."""
+    s = row["wall"] / base["wall"]
+    f = base["freq"] / row["freq"] if row["freq"] and base["freq"] else 1.0
+    w = row["wall_per_cpu"] / base["wall_per_cpu"] if row["wall_per_cpu"] and base["wall_per_cpu"] else 1.0
+    m = s / (f * w)
+    return s, f, m, w
+
+
+def share(x, s):
+    return 100 * math.log(x) / math.log(s) if s > SIGNIFICANT and x > 0 else 0.0
+
+
+def explain(row, base):
+    """Ranked list of (factor, title, explanation) for one configuration."""
+    s, f, m, w = decompose(row, base)
+    causes = []
+    if f > SIGNIFICANT:
+        causes.append((f, "clock frequency",
+                       f"the cores ran at {row['freq']:.2f} GHz instead of {base['freq']:.2f} GHz. With more "
+                       "busy cores the CPU lowers its turbo clock to stay within its power and thermal "
+                       "limits. Your processes are not competing with each other here, and placement "
+                       "cannot fix it; only fewer busy cores (or turbo off, for steadier timings) changes it."))
+    if m > SIGNIFICANT:
+        evidence = []
+        if row["ipc"] and base["ipc"]:
+            evidence.append(f"IPC {base['ipc']:.2f} → {row['ipc']:.2f}")
+        if row["mpki"] is not None and base["mpki"] is not None:
+            evidence.append(f"LLC misses per 1000 instructions {base['mpki']:.1f} → {row['mpki']:.1f}")
+        if row["dram_gbs"]:
+            evidence.append(f"≈{row['dram_gbs']:.1f} GB/s memory reads in total (estimate from LLC misses)")
+        what = ("each process needs more CPU cycles for the same work: they compete for something shared in "
+                "the hardware — the L3 cache, memory bandwidth, or the link between sockets.")
+        if row["mpki"] is not None and base["mpki"] is not None and base["mpki"] > 0:
+            if row["mpki"] > 1.5 * base["mpki"] + 0.5:
+                what += " LLC misses rose sharply, so the processes evict each other's data from the shared L3."
+            elif base["mpki"] > 5:
+                what += (" The miss rate itself barely changed but each miss costs more: the memory bandwidth "
+                         "is saturated.")
+        elif not row["ipc"]:
+            what += " (Without hardware counters this is inferred as what remains after clock and waiting.)"
+        causes.append((m, "shared cache / memory bandwidth", what + (f" Evidence: {'; '.join(evidence)}."
+                                                                      if evidence else "")))
+    if w > 1.05:
+        detail = []
+        if row["iowait"] > 0.05 or (row["psi_io"] or 0) > 0.10:
+            detail.append(f"I/O: CPUs were idle waiting for I/O {100 * row['iowait']:.0f}% of the time"
+                          + (f", some task stalled on I/O {100 * row['psi_io']:.0f}% of the time"
+                             if row["psi_io"] is not None else ""))
+        if row["swap_pages"] > 0 or (row["psi_mem"] or 0) > 0.05:
+            detail.append(f"memory capacity: {row['swap_pages']} pages swapped, memory pressure "
+                          f"{100 * (row['psi_mem'] or 0):.0f}% (peak RSS per process {row['maxrss_mb']:.0f} MB)")
+        cores = (row["cpus_used"] or 0)
+        if row["max_threads"] and cores and row["max_threads"] > cores:
+            detail.append(f"oversubscription: up to {row['max_threads']} threads on {cores} CPUs "
+                          f"(involuntary context switches {row['invcs_rate']:.0f}/s per process, baseline "
+                          f"{base['invcs_rate']:.0f}/s). Limit the threads each process starts")
+        elif row["invcs_rate"] > 1.3 * base["invcs_rate"] + 10:
+            detail.append(f"sharing CPUs with other processes on the machine: involuntary context switches "
+                          f"{base['invcs_rate']:.0f}/s → {row['invcs_rate']:.0f}/s per process")
+        if row["vcs_rate"] > 1.3 * base["vcs_rate"] + 10:
+            detail.append(f"blocking without I/O — locks, synchronisation or waiting on another process "
+                          f"(voluntary context switches {base['vcs_rate']:.0f}/s → {row['vcs_rate']:.0f}/s "
+                          "per process)")
+        if not detail:
+            detail.append("not clear from these counters")
+        causes.append((w, "waiting instead of running",
+                       f"wall time per CPU-second rose from {base['wall_per_cpu']:.2f} to "
+                       f"{row['wall_per_cpu']:.2f}. Likely: " + "; ".join(detail) + "."))
+    causes.sort(key=lambda c: -c[0])
+    return s, causes
+
+
+def recommend(rows):
+    rows = [r for r in rows if r["throughput"] and not r["failed"]]
+    if not rows:
+        return None
+    best = max(rows, key=lambda r: (r["throughput"], not r.get("same_as")))
+    same = [r for r in rows if r["layout"] in (best["layout"], "baseline") and r["k"] == best["k"]]
+    knee = min((r for r in same if r["throughput"] >= 0.90 * best["throughput"]), key=lambda r: r["n"])
+    return best, knee
+
+
+def fmt(v, spec, none="-"):
+    return none if v is None else format(v, spec)
+
+
+def print_report(data):
+    rows = summarize(data["batches"], data.get("identical", []))
+    failed_runs = sum(1 for b in data["batches"] for x in b["instances"] if x["rc"] != 0)
+    print(f"Command : {data['command']}")
+    t = data["topology"]
+    print(f"Machine : {t['model']}; {t['sockets']} socket(s), {t['physical_cores']} cores, "
+          f"L3 domains {' | '.join(t['l3_domains'])}")
+    if not data.get("perf_events"):
+        print(f"Counters: none ({data.get('perf_reason')}). IPC/LLC columns are empty; the cache/memory "
+              "factor is inferred.")
+    if failed_runs:
+        print(f"Failures: {failed_runs} copies exited with an error; they are left out of the analysis "
+              "(stderr is in the logs/ folder).")
+    ks = sorted({r["k"] for r in rows})
+    bases = {k: next((r for r in rows if r["layout"] == "baseline" and r["k"] == k), None) for k in ks}
+    if not any(bases.values()):
+        print("\nThe single copy run did not succeed; there is nothing to compare against.")
+        return
+    explained = set()
+    for i, k in enumerate(ks):
+        if not bases[k]:
+            continue
+        if len(ks) > 1:
+            print(f"\n{'=' * 30} {plural(k, 'core')} per copy {'=' * 30}")
+        report_k([r for r in rows if r["k"] == k], bases[k], data, legend=i == 0, explained=explained)
+
+    if data.get("warnings"):
+        print()
+        for w in data["warnings"]:
+            print(f"  note: {w}")
+
+    if len(ks) > 1:
+        compare_sizes(rows, bases)
+    rec = recommend(rows)
+    if rec:
+        best, knee = rec
+        base = bases[best["k"]]
+        layout = best["layout"] if best["layout"] != "baseline" else "spread"
+        print("\nRECOMMENDATION")
+        print(f"  Throughput ({plural(best['k'], 'core')} per copy, {layout} layout):")
+        for r in rows:
+            if r["layout"] in (best["layout"], "baseline") and r["k"] == best["k"]:
+                pct = r["throughput"] / best["throughput"]
+                print(f"    {r['n']:>3} copies  {r['throughput']:8.1f} jobs/min  {100 * pct:4.0f}%  "
+                      f"{'#' * round(30 * pct)}")
+        print(f"  Highest throughput: {best['n']} copies × {plural(best['k'], 'core')}, "
+              f"{layout} layout ({best['n'] * best['k']} cores, each copy {best['wall'] / base['wall']:.2f}× "
+              "slower than alone).")
+        if knee["n"] < best["n"]:
+            print(f"  {knee['n']} copies already reach {100 * knee['throughput'] / best['throughput']:.0f}% of that: "
+                  f"the other {(best['n'] - knee['n']) * best['k']} cores add little and are better used for "
+                  "other work.")
+        if best["split"]:
+            print(f"  Note: {best['split']} of these copies {'spans' if best['split'] == 1 else 'span'} two L3 groups "
+                  "(the cores do not divide evenly); the other layouts above avoid that.")
+        alternatives = []
+        for k in sorted({r["k"] for r in rows} - {best["k"]}):
+            cands = [r for r in rows if r["k"] == k and r.get("throughput") and not r["failed"]]
+            if cands:
+                alt = max(cands, key=lambda x: x["throughput"])
+                if alt["throughput"] >= 0.9 * best["throughput"]:
+                    alternatives.append(alt)
+        for alt in alternatives:
+            sooner = best["wall"] / alt["wall"]
+            print(f"  Close: {alt['n']} copies × {plural(alt['k'], 'core')} reaches "
+                  f"{100 * alt['throughput'] / best['throughput']:.0f}% of the best (within 10%) "
+                  f"and each job takes {alt['wall']:.1f} s instead of {best['wall']:.1f} s"
+                  + (f" — {sooner:.1f}× sooner per result." if sooner > 1.05 else "."))
+        print(f"  Run a job list this way:\n    cpu-opt run --jobs JOBS.txt --slots {best['n']} "
+              f"--layout {layout} --cores-per-job {best['k']}")
+        if best["slots"] and best["slots"][0]:
+            print(f"  CPU sets: {'  '.join(best['slots'][:12])}{' ...' if len(best['slots']) > 12 else ''}")
+
+
+def thread_check(base):
+    """One line on how the copy used its k cores when running alone."""
+    k = base["k"]
+    busy = base["busy_cores"] or 0
+    threads = base["max_threads"]
+    line = f"  Threads: alone, one copy kept {busy:.1f} of its {k} cores busy on average"
+    line += f" ({threads} threads seen)." if threads else "."
+    if k > 1 and busy < 1.3:
+        line += (f"\n  It hardly uses more than one core: the program is probably single-threaded, or it ignores "
+                 f"OMP_NUM_THREADS etc. Give it its own thread option, or use --cores-per-job 1.")
+    elif threads and threads > k * 1.5 + 1:
+        line += (f"\n  It starts more threads than it has cores ({threads} on {k}): they take turns. "
+                 "Set its thread count to the cores it gets.")
+    return line
+
+
+def compare_sizes(rows, bases):
+    """Several cores-per-copy values: how one copy scales, and the best throughput for each."""
+    ks = sorted(k for k in bases if bases[k])
+    k0 = ks[0]
+    print("\nJOB SIZES COMPARED")
+    print("  One copy alone (how well the program uses more threads):")
+    print(f"    {'cores':>5} {'wall s':>8} {'speedup':>8} {'efficiency':>10} {'busy cores':>10} {'threads':>8}")
+    for k in ks:
+        b = bases[k]
+        speedup = bases[k0]["wall"] / b["wall"]
+        eff = speedup / (k / k0)
+        print(f"    {k:>5} {b['wall']:>8.2f} {speedup:>7.2f}× {100 * eff:>9.0f}% {b['busy_cores']:>10.1f} "
+              f"{b['max_threads'] or '-':>8}")
+    print(f"    (speedup and efficiency relative to {k0} core{'s' if k0 > 1 else ''}; 100% = perfect scaling)")
+    print("  Best throughput for each job size (all copies running together):")
+    overall = max(r["throughput"] for r in rows if r.get("throughput") and not r["failed"])
+    for k in ks:
+        cands = [r for r in rows if r["k"] == k and r.get("throughput") and not r["failed"]]
+        if not cands:
+            continue
+        r = max(cands, key=lambda x: x["throughput"])
+        pct = r["throughput"] / overall
+        layout = r["layout"] if r["layout"] != "baseline" else "alone"
+        print(f"    {plural(k, 'core'):>8} × {plural(r['n'], 'copy').replace('copys', 'copies'):<10} {layout:<8} {r['throughput']:8.1f} jobs/min {100 * pct:5.0f}%  "
+              f"{'#' * round(30 * pct)}{'  (some copies span two L3 groups)' if r['split'] else ''}")
+    print("  Fewer cores per copy and more copies wins when the program scales poorly (serial parts,\n"
+          "  synchronisation); more cores per copy wins when copies fight over memory or cache, or when you\n"
+          "  need each result sooner.")
+
+
+def plural(n, word):
+    return f"{n} {word}{'s' if n != 1 else ''}"
+
+
+def report_k(rows, base, data, legend=True, explained=None):
+    explained = set() if explained is None else explained
+    print()
+    if base["k"] > 1:
+        print(thread_check(base))
+        print()
+    hdr = (f"{'layout':<8} {'n':>3} {'wall s':>8} {'slowdn':>6} {'GHz':>5} {'IPC':>5} {'MPKI':>6} {'GB/s~':>6} "
+           f"{'wall/cpu':>8} {'ivcs/s':>7} {'iowait':>6} {'jobs/min':>8}   {'clock':>5} {'cache/mem':>9} "
+           f"{'waiting':>7}")
+    print(hdr)
+    print("-" * len(hdr))
+    for r in rows:
+        s, f, m, w = decompose(r, base)
+        print(f"{r['layout']:<8} {r['n']:>3} {r['wall']:>8.2f} {s:>6.2f} {fmt(r['freq'], '5.2f'):>5} "
+              f"{fmt(r['ipc'], '5.2f'):>5} {fmt(r['mpki'], '6.1f'):>6} {fmt(r['dram_gbs'], '6.1f'):>6} "
+              f"{r['wall_per_cpu']:>8.2f} {r['invcs_rate']:>7.0f} {100 * r['iowait']:>5.0f}% "
+              f"{r['throughput']:>8.1f}   ×{f:>4.2f} {'×' + format(m, '.2f'):>9} {'×' + format(w, '.2f'):>7}"
+              f"{'  FAILED' if r['failed'] else ''}"
+              f"{'  (varied ' + format(100 * r['wall_spread'], '.0f') + '%)' if r['wall_spread'] > 0.15 else ''}"
+              f"{'  ' + str(r['split']) + ' split' if r['split'] else ''}"
+              f"{'  = ' + r['same_as'] + ' (same cores, not rerun)' if r.get('same_as') else ''}")
+    if legend:
+        print("\nslowdn = mean wall time / wall time of one copy alone = clock × cache/mem × waiting.\n"
+              "MPKI = LLC misses per 1000 instructions; GB/s~ = memory reads estimated from LLC misses;\n"
+              "wall/cpu > 1 means time spent not running (I/O, locks, waiting for a CPU);\n"
+              "split = copies whose cores span two L3 groups.")
+
+    print("\nWHERE THE SLOWDOWN COMES FROM")
+    layouts = [l for l in ("packed", "spread", "os") if any(r["layout"] == l for r in rows)]
+    for layout in layouts:
+        measured = [r for r in rows if r["layout"] == layout and not r.get("same_as")]
+        if not measured:
+            continue
+        top = max(measured, key=lambda r: r["n"])
+        s, causes = explain(top, base)
+        print(f"\n  {layout}, {top['n']} copies: {s:.2f}× slower than one copy alone")
+        if s <= SIGNIFICANT or not causes:
+            print("    no significant slowdown")
+            continue
+        for factor, title, text in causes:
+            if title in explained and title != "waiting instead of running":
+                print(f"    • {title} ×{factor:.2f} ({share(factor, s):.0f}% of the slowdown), as explained above")
+            else:
+                print(f"    • {title} ×{factor:.2f} ({share(factor, s):.0f}% of the slowdown): {text}")
+                explained.add(title)
+
+    physical = data["topology"]["physical_cores"]
+    compare = [(p, q) for p in rows if p["layout"] == "packed" and p["n"] * p["k"] < physical
+               for q in rows if q["layout"] == "spread" and q["n"] == p["n"]]
+    spread_wins = packed_wins = 0
+    if compare:
+        print("\n  packed vs spread (same number of copies; at full machine they use the same cores):")
+        for p, q in compare:
+            g = p["wall"] / q["wall"]
+            noise = max(0.10, p["wall_spread"] / 2, q["wall_spread"] / 2)
+            if g > 1 + noise:
+                spread_wins += 1
+                verdict = "spread is faster: copies sharing an L3 / socket hurt each other"
+            elif g < 1 - noise:
+                packed_wins += 1
+                verdict = "packed is faster: sharing a socket helps (e.g. data shared in L3)"
+            else:
+                verdict = "no clear difference" + (" (runs were noisy)" if noise > 0.10 else "")
+            print(f"    n={p['n']:<3} packed/spread wall {g:.2f} — {verdict}")
+    worst_m = max((decompose(r, base)[2] for r in rows if r["layout"] != "baseline"), default=1.0)
+    print("\n  Conclusion:", end=" ")
+    if spread_wins:
+        print("the contention is per socket / per L3 cache. Spread copies across L3 domains, and mix\n"
+              "  cache-heavy jobs with light ones on each socket.")
+    elif packed_wins:
+        print("copies benefit from sharing a socket; keep them together (packed).")
+    elif worst_m > 1.3:
+        print("the contention is machine-wide (memory bandwidth or the inter-socket link): placement does\n"
+              "  not help, only running fewer copies at once does. See the throughput curve below.")
+    else:
+        print("no significant contention between the copies; use all cores.")
+
+
+
+def cmd_report(args):
+    path = args.dir if args.dir.endswith(".json") else os.path.join(args.dir, "results.json")
+    with open(path) as f:
+        print_report(json.load(f))
+
+
+# ----------------------------------------------------------------------------- run
+
+def cmd_run(args):
+    topo = Topology()
+    n, layout, k = args.slots, args.layout, args.cores_per_job
+    if args.from_results:
+        path = args.from_results if args.from_results.endswith(".json") else \
+            os.path.join(args.from_results, "results.json")
+        with open(path) as f:
+            saved = json.load(f)
+            rec = recommend(summarize(saved["batches"], saved.get("identical", [])))
+        if not rec:
+            sys.exit(f"no usable runs in {path}")
+        best = rec[0]
+        n = n or best["n"]
+        layout = best["layout"] if best["layout"] != "baseline" else "spread"
+        k = best["k"]
+    n = n or topo.physical_cores() // k
+    source = open(args.jobs) if args.jobs != "-" else sys.stdin
+    with source:
+        jobs = [l.rstrip("\n") for l in source if l.strip() and not l.lstrip().startswith("#")]
+    if not jobs:
+        sys.exit("no jobs given")
+    slots = topo.slots(n, k, layout)
+    env = thread_env(k, args.thread_env)
+    print(f"cpu-opt run: {len(jobs)} jobs, {n} at a time, {layout} layout, {k} core(s) each")
+    if layout != "os":
+        print(f"  CPU sets: {'  '.join(fmt_cpulist(s) for s in slots)}")
+    log = open(args.log, "w") if args.log else None
+    if log:
+        log.write("job\tslot\tcpus\tstart\twall_s\tcpu_s\trc\tcommand\n")
+    free, running, pending = list(range(n)), {}, list(enumerate(jobs))
+    t0, failures, done = time.monotonic(), 0, 0
+    try:
+        while pending or running:
+            while pending and free:
+                j, cmd = pending.pop(0)
+                slot = free.pop(0)
+                cpus = slots[slot]
+                p = spawn(["/bin/sh", "-c", expand(cmd, slot=slot, job=j, k=k, cpus=fmt_cpulist(cpus or topo.cpus))],
+                          cpus, env, None if args.show_output else subprocess.DEVNULL, None)
+                running[p.pid] = (j, slot, cmd, time.monotonic(), p)
+            pid, status, ru = os.wait4(-1, 0)
+            if pid not in running:
+                continue
+            j, slot, cmd, start, p = running.pop(pid)
+            p.returncode = rc = exit_code(status)
+            wall = time.monotonic() - start
+            free.append(slot)
+            done += 1
+            failures += rc != 0
+            cpus = fmt_cpulist(slots[slot]) if slots[slot] else "any"
+            print(f"  [{done}/{len(jobs)}] {'ok ' if rc == 0 else f'rc={rc}'} {wall:7.1f}s  cpus {cpus:<8} {cmd[:70]}")
+            if log:
+                log.write(f"{j}\t{slot}\t{cpus}\t{start - t0:.2f}\t{wall:.2f}\t"
+                          f"{ru.ru_utime + ru.ru_stime:.2f}\t{rc}\t{cmd}\n")
+                log.flush()
+    except KeyboardInterrupt:
+        print("\ninterrupted; stopping running jobs")
+        kill_groups(list(running))
+        sys.exit(130)
+    print(f"done in {time.monotonic() - t0:.1f}s, {failures} failed")
+    sys.exit(1 if failures else 0)
+
+
+# ----------------------------------------------------------------------------- devices
+
+DEVICE_CLASSES = {          # PCI class prefix -> kind
+    "0x0300": "gpu", "0x0302": "gpu",
+    "0x0200": "nic", "0x0207": "infiniband",
+    "0x0108": "nvme", "0x0104": "raid", "0x0107": "sas",
+}
+DEVICE_LABELS = {"gpu": "GPU", "nic": "NIC", "infiniband": "IB", "nvme": "NVMe", "raid": "RAID", "sas": "SAS"}
+
+
+def nvidia_gpus():
+    """PCI address -> {index, name, mem_mib} from nvidia-smi, if it is there."""
+    if SYSROOT or not shutil.which("nvidia-smi"):
+        return {}
+    try:
+        r = subprocess.run(["nvidia-smi", "--query-gpu=index,name,pci.bus_id,memory.total",
+                            "--format=csv,noheader,nounits"], capture_output=True, text=True, timeout=15)
+    except (OSError, subprocess.TimeoutExpired):
+        return {}
+    gpus = {}
+    for line in r.stdout.splitlines():
+        parts = [x.strip() for x in line.split(",")]
+        if len(parts) == 4 and parts[0].isdigit():
+            gpus[parts[2].lower()[-12:]] = {"index": int(parts[0]), "name": parts[1],
+                                            "mem_mib": int(parts[3]) if parts[3].isdigit() else None}
+    return gpus
+
+
+def pci_names():
+    """PCI address -> device name, from one 'lspci -mmD' call."""
+    if SYSROOT or not shutil.which("lspci"):
+        return {}
+    try:
+        out = subprocess.run(["lspci", "-mmD"], capture_output=True, text=True, timeout=10).stdout
+    except (OSError, subprocess.TimeoutExpired):
+        return {}
+    names = {}
+    for line in out.splitlines():
+        try:
+            fields = shlex.split(line)
+        except ValueError:
+            continue
+        if len(fields) >= 4:
+            names[fields[0]] = fields[3]
+    return names
+
+
+def pcie_link(path, which):
+    speed, width = read(f"{path}/{which}_link_speed"), read(f"{path}/{which}_link_width")
+    if not speed or not width:
+        return None
+    try:
+        gts = float(speed.split()[0])
+    except ValueError:
+        return None
+    gen = {2.5: 1, 5.0: 2, 8.0: 3, 16.0: 4, 32.0: 5, 64.0: 6}.get(gts)
+    return f"Gen{gen} x{width}" if gen else f"{gts} GT/s x{width}"
+
+
+def device_locality(topo, path):
+    """(socket, local CPUs, how it was found) for a PCI device. Firmware NUMA info first; without it
+    (one NUMA node, e.g. memory interleaving), the PCI root bus number, which multi-socket servers
+    split evenly between sockets (2 sockets: buses 0x00-0x7f socket 0, 0x80-0xff socket 1)."""
+    all_cpus = set(topo.cpus)
+    local = parse_cpulist(read(f"{path}/local_cpulist", "") or "") & all_cpus
+    if local and local != all_cpus:
+        sockets = {topo.socket[c] for c in local}
+        return (sockets.pop() if len(sockets) == 1 else None), local, "reported by firmware"
+    if len(topo.sockets) == 1:
+        return topo.sockets[0], all_cpus, "only socket"
+    root = next((p for p in os.path.realpath(path).split("/") if p.startswith("pci") and ":" in p), "")
+    try:
+        bus = int(root.split(":")[1], 16)
+    except (IndexError, ValueError):
+        return None, all_cpus, "unknown"
+    socket = topo.sockets[bus * len(topo.sockets) // 256]
+    return socket, {c for c in topo.cpus if topo.socket[c] == socket}, \
+        f"inferred from PCI root bus 0x{bus:02x}; the firmware gives no NUMA info"
+
+
+def detect_devices(topo, kinds=None):
+    try:
+        devices = sorted(os.listdir(SYS_PCI))
+    except OSError:
+        return []
+    names = nvidia = None
+    found = []
+    for dev in devices:
+        path = os.path.join(SYS_PCI, dev)
+        cls = read(f"{path}/class", "") or ""
+        kind = DEVICE_CLASSES.get(cls[:6])
+        vendor = read(f"{path}/vendor", "")
+        if not kind or (kinds and kind not in kinds) or os.path.exists(f"{path}/physfn"):
+            continue                                    # physfn: an SR-IOV virtual function
+        if kind == "gpu" and vendor in BMC_VENDORS:
+            continue
+        if names is None:
+            names, nvidia = pci_names(), nvidia_gpus()
+        socket, local, how = device_locality(topo, path)
+        nv = nvidia.get(dev.lower(), {}) if kind == "gpu" else {}
+        ifaces = []
+        for sub in ("net", "nvme", "infiniband"):
+            try:
+                ifaces += sorted(os.listdir(f"{path}/{sub}"))
+            except OSError:
+                pass
+        driver = os.path.basename(os.path.realpath(f"{path}/driver")) if os.path.exists(f"{path}/driver") else None
+        numa = read(f"{path}/numa_node", "-1") or "-1"
+        found.append({
+            "kind": kind, "pci": dev, "vendor": PCI_VENDORS.get(vendor, f"PCI {vendor}"),
+            "name": nv.get("name") or names.get(dev) or f"device {read(f'{path}/device', '?')}",
+            "index": nv.get("index"), "mem_mib": nv.get("mem_mib"), "interfaces": ifaces,
+            "socket": socket, "socket_source": how, "local_cpus": fmt_cpulist(local),
+            "numa_node": int(numa) if numa.lstrip("-").isdigit() and int(numa) >= 0 else None,
+            "link": pcie_link(path, "current"), "link_max": pcie_link(path, "max"), "driver": driver,
+        })
+    return found
+
+
+def detect_gpus(topo):
+    return detect_devices(topo, {"gpu"})
+
+
+def device_label(d):
+    if d["kind"] == "gpu" and d["index"] is not None:
+        return f"GPU {d['index']}"
+    if d["interfaces"]:
+        return f"{DEVICE_LABELS[d['kind']]} {','.join(d['interfaces'])}"
+    return f"{DEVICE_LABELS[d['kind']]} {d['pci'][5:]}"
+
+
+def link_note(d):
+    if not d["link"]:
+        return ""
+    text = f"PCIe {d['link']}" + (f" (max {d['link_max']})" if d["link_max"] and d["link_max"] != d["link"] else "")
+    if d["link_max"] and d["link"] != d["link_max"]:
+        cur_w, max_w = d["link"].split("x")[-1], d["link_max"].split("x")[-1]
+        if cur_w != max_w:
+            text += " — narrower than possible: slot wired x" + cur_w + ", or the link trained down; check under load"
+        elif d["kind"] == "gpu":
+            text += " — slower now: normal power saving while idle"
+    return text
+
+
+# ----------------------------------------------------------------------------- system view
+
+def kb_text(kb):
+    kb = int(kb)
+    if kb >= 1024 * 1024:
+        return f"{kb / 1024 / 1024:.1f} GB" if kb % (1024 * 1024) else f"{kb // (1024 * 1024)} GB"
+    if kb >= 1024:
+        return f"{kb / 1024:.1f} MB".replace(".0 MB", " MB")
+    return f"{kb} KB"
+
+
+def cache_kb(size):
+    size = (size or "0K").strip().upper()
+    mult = {"K": 1, "M": 1024, "G": 1024 * 1024}.get(size[-1:], None)
+    return int(size[:-1]) * mult if mult else int(size) // 1024
+
+
+def cpu_caches(c):
+    """[(level, type, size_kb, shared CPUs)] for one CPU."""
+    base = f"{SYS_CPU}/cpu{c}/cache"
+    out = []
+    try:
+        indexes = sorted(i for i in os.listdir(base) if i.startswith("index"))
+    except OSError:
+        return out
+    for idx in indexes:
+        level, ctype = read(f"{base}/{idx}/level"), read(f"{base}/{idx}/type", "")
+        shared = read(f"{base}/{idx}/shared_cpu_list")
+        if level and shared:
+            out.append((int(level), ctype, cache_kb(read(f"{base}/{idx}/size")), frozenset(parse_cpulist(shared))))
+    return out
+
+
+def node_memory():
+    """NUMA node -> (total kB, free kB)."""
+    mem = {}
+    try:
+        names = os.listdir(SYS_NODE)
+    except OSError:
+        return mem
+    for name in names:
+        if name.startswith("node") and name[4:].isdigit():
+            total = free = 0
+            for line in (read(f"{SYS_NODE}/{name}/meminfo", "") or "").splitlines():
+                parts = line.split()
+                if len(parts) >= 4 and parts[2] == "MemTotal:":
+                    total = int(parts[3])
+                elif len(parts) >= 4 and parts[2] == "MemFree:":
+                    free = int(parts[3])
+            mem[int(name[4:])] = (total, free)
+    return mem
+
+
+def core_types():
+    """CPU -> 'P' / 'E' on hybrid Intel CPUs, else {}."""
+    types = {}
+    for pmu, kind in (("cpu_core", "P"), ("cpu_atom", "E")):
+        for c in parse_cpulist(read(f"{SYSROOT}/sys/devices/{pmu}/cpus", "") or ""):
+            types[c] = kind
+    return types if len(set(types.values())) > 1 else {}
+
+
+def dimm_slots():
+    """Memory slots from dmidecode (needs root). Returns (list, reason-if-unavailable)."""
+    if SYSROOT:
+        return None, "not available in a simulated system"
+    if os.geteuid() != 0:
+        return None, "run as root (sudo cpu-opt topo) to see memory slots, sizes and speeds"
+    if not shutil.which("dmidecode"):
+        return None, "dmidecode is not installed"
+    try:
+        out = subprocess.run(["dmidecode", "-t", "17"], capture_output=True, text=True, timeout=15).stdout
+    except (OSError, subprocess.TimeoutExpired):
+        return None, "dmidecode failed"
+    slots, cur = [], None
+    for line in out.splitlines():
+        if line.startswith("Memory Device"):
+            cur = {}
+            slots.append(cur)
+        elif cur is not None and ":" in line and line.startswith("\t") and not line.startswith("\t\t"):
+            key, _, value = line.strip().partition(":")
+            cur[key.strip()] = value.strip()
+    result = []
+    for s in slots:
+        size = s.get("Size", "")
+        empty = not size or "No Module" in size or size.startswith("0")
+        where = f"{s.get('Bank Locator', '')} {s.get('Locator', '')}"
+        m = re.search(r"(?:\bP|CPU|PROC|Proc|Node|NODE|Socket)\s*_?(\d+)", where)
+        result.append({"locator": s.get("Locator", "?"), "bank": s.get("Bank Locator", ""),
+                       "size": None if empty else size, "type": s.get("Type", ""),
+                       "speed": s.get("Configured Memory Speed") or s.get("Configured Clock Speed") or s.get("Speed", ""),
+                       "cpu_tag": int(m.group(1)) if m else None})
+    tags = [r["cpu_tag"] for r in result if r["cpu_tag"] is not None]
+    base = min(tags) if tags else 0
+    for r in result:
+        r["socket"] = r["cpu_tag"] - base if r["cpu_tag"] is not None else None
+    return result, None
+
+
+class Level:
+    def __init__(self, name, part):
+        self.name, self.part, self.aliases = name, part, []
+
+
+def partition(cpus, key):
+    groups = defaultdict(set)
+    for c in cpus:
+        groups[key(c)].add(c)
+    return {c: frozenset(groups[key(c)]) for c in cpus}
+
+
+def refines(a, b):
+    return all(a[c] <= b[c] for c in a)
+
+
+def same(a, b):
+    return all(a[c] == b[c] for c in a)
+
+
+class SystemView:
+    """Everything topo shows: the CPU hierarchy, caches, memory, clocks and devices."""
+
+    def __init__(self, topo):
+        self.topo = topo
+        cpus = topo.cpus
+        self.caches = {c: cpu_caches(c) for c in cpus}
+        self.die = {c: int(read(f"{SYS_CPU}/cpu{c}/topology/die_id", "0") or 0) for c in cpus}
+        self.node_of = {c: n for n, ncpus in topo.numa.items() for c in ncpus}
+        self.mem = node_memory()
+        self.types = core_types()
+        self.devices = detect_devices(topo)
+        self.vendor = ""
+        for line in (read(f"{SYSROOT}/proc/cpuinfo", "") or "").splitlines():
+            if line.startswith("vendor_id"):
+                self.vendor = line.split(":", 1)[1].strip()
+                break
+        core_part = partition(cpus, lambda c: topo.core_key[c] + (self.die[c],))
+        self.core_part = core_part
+
+        def cache_part(level):
+            if not all(any(lv == level and t != "Instruction" for lv, t, _, _ in self.caches[c]) for c in cpus):
+                return None
+            return {c: next(s for lv, t, _, s in self.caches[c] if lv == level and t != "Instruction")
+                    & frozenset(cpus) for c in cpus}
+
+        candidates = [
+            ("socket", partition(cpus, lambda c: topo.socket[c])),
+            ("numa", partition(cpus, lambda c: self.node_of.get(c, -1)) if self.node_of else None),
+            ("die", partition(cpus, lambda c: (topo.socket[c], self.die[c]))),
+            ("l3", cache_part(3)),
+            ("l2", cache_part(2)),
+        ]
+        self.levels, self.unnested = [], []
+        for name, part in candidates:
+            if part is None or same(part, core_part):
+                continue
+            alias = next((lv for lv in self.levels if same(lv.part, part)), None)
+            if alias:
+                alias.aliases.append(name)
+            elif (not self.levels or refines(part, self.levels[-1].part)) and refines(core_part, part):
+                self.levels.append(Level(name, part))
+            else:
+                self.unnested.append(name)
+        # stable numbering of L3 / L2 groups across the machine
+        self.group_no = {}
+        for name in ("l3", "l2"):
+            part = cache_part(3 if name == "l3" else 2)
+            if part:
+                blocks = [b for b in sorted(set(part.values()), key=min)
+                          if name == "l3" or len({core_part[c] for c in b}) > 1]
+                for i, block in enumerate(blocks):
+                    self.group_no[(name, block)] = i
+
+    def cache_size(self, c, level):
+        return next((kb for lv, t, kb, _ in self.caches[c] if lv == level and t != "Instruction"), None)
+
+    def label(self, name, block, short=False):
+        c = min(block)
+        if short and name in ("l3", "l2"):
+            return f"L{name[1]} {kb_text(self.cache_size(c, int(name[1])))}"
+        if name == "socket":
+            return f"Socket {self.topo.socket[c]}"
+        if name == "numa":
+            node = self.node_of.get(c)
+            total, free = self.mem.get(node, (0, 0))
+            return f"NUMA node {node}" + (f" · {kb_text(total)} memory ({kb_text(free)} free)" if total else "")
+        if name == "die":
+            return f"Die {self.die[c]}"
+        if name == "l3":
+            tag = " (CCX)" if "AMD" in self.vendor else ""
+            return f"L3 group {self.group_no.get(('l3', block), '?')}{tag} · {kb_text(self.cache_size(c, 3))} L3"
+        if name == "l2":
+            return f"L2 cluster {self.group_no.get(('l2', block), '?')} · {kb_text(self.cache_size(c, 2))} L2"
+        return name
+
+    def counts(self, block):
+        cores = {self.core_part[c] for c in block}
+        return (f"{len(cores)} core{'s' if len(cores) != 1 else ''}"
+                + (f" / {len(block)} threads" if len(block) != len(cores) else ""))
+
+    def as_dict(self):
+        return {
+            "model": self.topo.model, "vendor": self.vendor,
+            "levels": [[lv.name] + lv.aliases for lv in self.levels], "not_nested": self.unnested,
+            "tree": self._tree_dict(0, frozenset(self.topo.cpus)),
+            "numa_memory_kb": {str(n): {"total": t, "free": f} for n, (t, f) in self.mem.items()},
+            "devices": self.devices,
+        }
+
+    def _tree_dict(self, depth, block):
+        if depth == len(self.levels):
+            cores = sorted({self.core_part[c] for c in block}, key=min)
+            return [{"core": sorted(core)} for core in cores]
+        lv = self.levels[depth]
+        out = []
+        for child in sorted({lv.part[c] for c in block}, key=min):
+            out.append({"level": lv.name, "also": lv.aliases, "label": self.label(lv.name, child),
+                        "cpus": fmt_cpulist(child), "children": self._tree_dict(depth + 1, child)})
+        return out
+
+
+class Style:
+    def __init__(self, enabled):
+        self.on = enabled
+
+    def _wrap(self, code, text):
+        return f"\x1b[{code}m{text}\x1b[0m" if self.on else text
+
+    def bold(self, t): return self._wrap("1", t)
+    def dim(self, t): return self._wrap("2", t)
+    def cyan(self, t): return self._wrap("36", t)
+    def magenta(self, t): return self._wrap("35", t)
+    def yellow(self, t): return self._wrap("33", t)
+    def green(self, t): return self._wrap("32", t)
+
+
+def print_system(view, st, width):
+    topo = view.topo
+    cpus = topo.cpus
+    c0 = cpus[0]
+    nsock = len(topo.sockets)
+    ncores = topo.physical_cores()
+    print(st.bold(f"{nsock} × {topo.model or 'unknown CPU'}" if nsock > 1 else topo.model or "unknown CPU"))
+
+    def row(name, text):
+        print(f"  {st.dim(f'{name:<9}')}{text}")
+
+    threads = max(len(v) for v in topo.cores.values())
+    row("Cores", f"{ncores} physical, {len(cpus)} hardware threads"
+                 f" ({'SMT ' + str(threads) + ' threads per core' if topo.smt else 'SMT off'})"
+                 + (f" · {len({view.core_part[c] for c, t in view.types.items() if t == 'P'})} P-cores, "
+                    f"{len({view.core_part[c] for c, t in view.types.items() if t == 'E'})} E-cores"
+                    if view.types else ""))
+    fmin, fmax = read(f"{SYS_CPU}/cpu{c0}/cpufreq/cpuinfo_min_freq"), read(f"{SYS_CPU}/cpu{c0}/cpufreq/cpuinfo_max_freq")
+    base = read(f"{SYS_CPU}/cpu{c0}/cpufreq/base_frequency")
+    if not base:
+        m = re.search(r"@\s*([\d.]+)\s*GHz", topo.model)
+        base = str(int(float(m.group(1)) * 1e6)) if m else None
+    gov, drv = read(f"{SYS_CPU}/cpu{c0}/cpufreq/scaling_governor"), read(f"{SYS_CPU}/cpu{c0}/cpufreq/scaling_driver")
+    no_turbo, boost = read(f"{SYS_CPU}/intel_pstate/no_turbo"), read(f"{SYS_CPU}/cpufreq/boost")
+    turbo = "on" if no_turbo == "0" or boost == "1" else "off" if no_turbo == "1" or boost == "0" else None
+    clock = []
+    if fmin and fmax:
+        clock.append(f"{int(fmin) / 1e6:.1f}–{int(fmax) / 1e6:.1f} GHz")
+    if base:
+        clock.append(f"base {int(base) / 1e6:.2f} GHz")
+    if gov:
+        clock.append(f"governor {gov}" + (f" ({drv})" if drv else ""))
+    if turbo:
+        clock.append(f"turbo {turbo}")
+    if clock:
+        row("Clock", " · ".join(clock))
+
+    total_kb = 0
+    for line in (read(f"{SYSROOT}/proc/meminfo", "") or "").splitlines():
+        if line.startswith("MemTotal:"):
+            total_kb = int(line.split()[1])
+    nodes = len(topo.numa)
+    level_names = [n for lv in view.levels for n in [lv.name] + lv.aliases]
+    if nodes > 1 and "numa" in level_names:
+        mem_text = f"{kb_text(total_kb)} in {nodes} NUMA nodes (memory local to a group of CPUs, shown below)"
+    elif nodes == 1 and nsock > 1:
+        mem_text = (f"{kb_text(total_kb)} · {st.yellow('1 NUMA node for ' + str(nsock) + ' sockets')}: "
+                    "memory is interleaved across sockets, so no memory is local to a socket")
+    else:
+        mem_text = f"{kb_text(total_kb)}" + (f" in {nodes} NUMA nodes" if nodes > 1 else "")
+    row("Memory", mem_text)
+
+    # caches: who shares each level
+    parts = []
+    for level, ctype, kb, shared in view.caches[c0]:
+        name = f"L{level}" + {"Data": "d", "Instruction": "i"}.get(ctype, "")
+        core = view.core_part[c0]
+        if shared <= core:
+            scope = "per core"
+        elif shared >= set(c for c in cpus if topo.socket[c] == topo.socket[c0]):
+            scope = "per socket"
+        else:
+            n = len({view.core_part[c] for c in shared if c in view.core_part})
+            scope = f"per {n} cores"
+        parts.append(f"{name} {kb_text(kb)} {scope}")
+    if parts:
+        row("Caches", " · ".join(parts))
+    if "numa" in view.unnested and nodes > 1:
+        row("Note", "NUMA nodes do not line up with the CPU groups below; see 'NUMA distances'")
+
+    # ---- the tree
+    print()
+    cell_w = max(len("|".join(map(str, sorted(core)))) for core in set(view.core_part.values()))
+    attach = defaultdict(list)          # (depth, block) -> devices
+    loose = []
+    for d in view.devices:
+        local = parse_cpulist(d["local_cpus"]) if d["local_cpus"] else set()
+        if not local:
+            loose.append(d)
+            continue
+        spot = None
+        for depth, lv in enumerate(view.levels):
+            blocks = {lv.part[c] for c in local}
+            if len(blocks) == 1 and local <= next(iter(blocks)):
+                spot = (depth, next(iter(blocks)))
+        if spot:
+            attach[spot].append(d)
+        else:
+            loose.append(d)
+
+    def device_lines(dev_list, prefix):
+        for d in dev_list:
+            icon = "◆" if d["kind"] == "gpu" else "◇"
+            mem = f" · {d['mem_mib'] / 1024:.0f} GB" if d.get("mem_mib") else ""
+            star = "*" if "inferred" in d["socket_source"] else ""
+            head = f"{icon} {device_label(d)}{star}: {d['name']}{mem} · PCI {d['pci'][5:]}"
+            col = st.magenta if d["kind"] == "gpu" else st.green
+            print(prefix + col(head))
+            extra = [x for x in (link_note(d), f"driver {d['driver']}" if d["driver"] else "") if x]
+            if extra:
+                print(prefix + "  " + st.dim(" · ".join(extra)))
+
+    def cells(block):
+        cores = sorted({view.core_part[c] for c in block}, key=min)
+        out = []
+        for core in cores:
+            text = "|".join(map(str, sorted(core))).rjust(cell_w)
+            kind = view.types.get(min(core))
+            out.append(st.dim(f"[{text}]") if kind == "E" else f"[{text}]")
+        return out
+
+    def walk(depth, block, prefix):
+        if depth == len(view.levels):
+            items = cells(block)
+            per_line = max(1, (width - len(prefix)) // (cell_w + 3))
+            for i in range(0, len(items), per_line):
+                print(prefix + " ".join(items[i:i + per_line]))
+            return
+        lv = view.levels[depth]
+        children = sorted({lv.part[c] for c in block}, key=min)
+        singles = [ch for ch in children if len({view.core_part[c] for c in ch}) == 1]
+        if lv.name in ("l2", "l3") and singles:
+            # e.g. P-cores with a private L2 next to E-core clusters: no subtree per core
+            merged = frozenset().union(*singles)
+            only = len(singles) == len(children)
+            kb = kb_text(view.cache_size(min(merged), int(lv.name[1])))
+            print(f"{prefix}{'└─ ' if only else '├─ '}{st.dim(f'cores with their own {kb} L{lv.name[1]}')}  "
+                  f"{st.dim(view.counts(merged) + ' · CPUs ' + fmt_cpulist(merged))}")
+            walk(len(view.levels), merged, prefix + ("   " if only else "│  "))
+            children = [ch for ch in children if ch not in singles]
+        for i, child in enumerate(children):
+            last = i == len(children) - 1
+            names = [view.label(lv.name, child)] + [view.label(a, child, short=True) for a in lv.aliases if a != "die"]
+            title = st.bold(names[0]) + "".join(" · " + st.cyan(n) if n.startswith(("L3", "L2", "NUMA"))
+                                                else " · " + n for n in names[1:])
+            print(f"{prefix}{'└─ ' if last else '├─ '}{title}  {st.dim(view.counts(child) + ' · CPUs ' + fmt_cpulist(child))}")
+            inner = prefix + ("   " if last else "│  ")
+            device_lines(attach.get((depth, child), []), inner)
+            walk(depth + 1, child, inner)
+
+    print(st.bold("Machine") + "  " + st.dim(view.counts(set(cpus)) + " · CPUs " + fmt_cpulist(cpus)))
+    device_lines(loose, "│  ")
+    walk(0, frozenset(cpus), "")
+    legend = "[n] = one core, numbers are its CPU ids" + (" (hardware threads joined by |)" if topo.smt else "")
+    if view.types:
+        legend += "; dim cells are E-cores"
+    print(st.dim(legend))
+    if any("inferred" in d["socket_source"] for d in view.devices):
+        print(st.dim("* socket inferred from the PCI bus number: the firmware gives no NUMA information "
+                     "for devices"))
+
+    # ---- NUMA distances
+    if nodes > 1:
+        print("\n" + st.bold("NUMA distances") + st.dim("  (relative memory latency; 10 = local)"))
+        ids = sorted(topo.numa)
+        print("        " + "".join(f"{'node ' + str(n):>8}" for n in ids))
+        for n in ids:
+            dist = (read(f"{SYS_NODE}/node{n}/distance", "") or "").split()
+            print(f"  node {n:<2}" + "".join(f"{d:>8}" for d in dist))
+
+    # ---- GPU-to-GPU links
+    if not SYSROOT and sum(1 for d in view.devices if d["kind"] == "gpu" and d["index"] is not None) > 1:
+        print("\n" + st.bold("GPU links") + st.dim("  (nvidia-smi topo -m: NV# = NVLink, PIX/PXB = PCIe switch, "
+                                                   "PHB/NODE = same socket, SYS = across sockets)"))
+        try:
+            out = subprocess.run(["nvidia-smi", "topo", "-m"], capture_output=True, text=True, timeout=15).stdout
+        except (OSError, subprocess.TimeoutExpired):
+            out = ""
+        for line in out.splitlines():
+            if not line.strip() or line.startswith("Legend"):
+                break
+            print("  " + re.sub(r"\x1b\[[0-9;]*m", "", line))
+
+    # ---- memory slots
+    slots, why = dimm_slots()
+    print("\n" + st.bold("Memory slots"))
+    if slots is None:
+        print("  " + st.dim(why))
+    else:
+        used = [s for s in slots if s["size"]]
+        kinds = sorted({f"{s['size']} {s['type']} {s['speed']}".strip() for s in used})
+        print(f"  {len(slots)} slots, {len(used)} used ({', '.join(kinds) or '-'}), {len(slots) - len(used)} empty")
+        by_socket = defaultdict(list)
+        for s in slots:
+            by_socket[s["socket"]].append(s)
+        for sock in sorted(by_socket, key=lambda x: (x is None, x)):
+            items = [(s["locator"] + ":" + (s["size"].replace(" ", "") if s["size"] else st.dim("empty")))
+                     for s in by_socket[sock]]
+            print(f"  {('socket ' + str(sock)) if sock is not None else 'other':<9} " + "  ".join(items))
+
+
+def cmd_topo(args):
+    topo = Topology()
+    view = SystemView(topo)
+    if args.json:
+        print(json.dumps(view.as_dict(), indent=1))
+        return
+    st = Style(sys.stdout.isatty() and not os.environ.get("NO_COLOR"))
+    width = shutil.get_terminal_size((100, 24)).columns
+    print_system(view, st, width)
+    if not SYSROOT:
+        events, reason = perf_check()
+        print("\n" + st.bold("Measurement"))
+        print(f"  hardware counters: {'available' if events else reason}")
+        for w in environment_warnings(topo):
+            print(f"  {st.yellow('note')}: {w}")
+    n = min(4, topo.physical_cores())
+    print("\n" + st.bold("Placement") + st.dim(f"  (what cpu-opt sweep/run use for {n} copies)"))
+    for layout in ("packed", "spread"):
+        print(f"  {layout:<7} {'  '.join(fmt_cpulist(s) for s in topo.slots(n, 1, layout))}")
+
+
+# ----------------------------------------------------------------------------- main
+
+def main():
+    ap = argparse.ArgumentParser(prog="cpu-opt", description=__doc__,
+                                 formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = ap.add_subparsers(dest="cmd", required=True)
+
+    tp = sub.add_parser("topo", help="draw the system: sockets, NUMA nodes, caches, cores, memory, devices")
+    tp.add_argument("--json", action="store_true", help="print the topology as JSON")
+
+    sw = sub.add_parser("sweep", help="run 1..N copies of a command and explain the slowdown",
+                        description="Runs CMD alone, then n copies at once in each layout, and attributes "
+                                    "the slowdown to clock frequency, shared cache/memory, or waiting. "
+                                    "In CMD, {i} is the copy number, {n} the number of copies, {k} the "
+                                    "cores per copy and {cpus} the copy's CPU list.")
+    sw.add_argument("--counts", help="numbers of copies as a list, e.g. 1,2,4,8-10 (default: 1,2,4,.. "
+                                     "per-L3, all cores)")
+    sw.add_argument("--layouts", default="packed,spread",
+                    help="packed (fill one socket/L3 first), spread (balance across L3s), os (no pinning)")
+    sw.add_argument("--cores-per-job", default="1",
+                    help="CPUs (threads) given to each copy (default 1). A list such as 1,2,4,10 sweeps "
+                         "each and compares them: few big copies or many small ones")
+    sw.add_argument("--repeat", type=int, default=1, help="repeat the whole sweep R times (default 1)")
+    sw.add_argument("--cooldown", type=float, default=2.0, help="seconds of pause between runs (default 2)")
+    sw.add_argument("--timeout", type=float, default=0, help="kill a run after this many seconds")
+    sw.add_argument("--out", help="results directory (default cpu-opt-results/<timestamp>)")
+    sw.add_argument("--no-perf", action="store_true", help="do not use hardware counters")
+    sw.add_argument("--perf-events", help="extra perf events to record, comma separated")
+    sw.add_argument("--no-thread-env", dest="thread_env", action="store_false",
+                    help="do not set OMP_NUM_THREADS etc. to --cores-per-job")
+    sw.add_argument("--keep-output", action="store_true", help="save each copy's stdout in logs/")
+    sw.add_argument("command", nargs=argparse.REMAINDER)
+
+    rp = sub.add_parser("report", help="print the analysis of a saved sweep")
+    rp.add_argument("dir", help="results directory or results.json")
+
+    rn = sub.add_parser("run", help="run a list of jobs, N at a time, pinned",
+                        description="Runs each line of FILE as a shell command, at most --slots at a time, "
+                                    "each pinned to its own CPU set. In a command, {slot}, {job}, {k} (cores "
+                                    "per job) and {cpus} are replaced.")
+    rn.add_argument("--jobs", required=True, help="file with one command per line ('-' for stdin)")
+    rn.add_argument("--slots", type=int, help="jobs at a time (default: one per physical core)")
+    rn.add_argument("--layout", default="spread", choices=LAYOUTS)
+    rn.add_argument("--cores-per-job", type=int, default=1)
+    rn.add_argument("--from", dest="from_results", help="take slots/layout from a sweep's recommendation")
+    rn.add_argument("--log", help="write a TSV log of every job")
+    rn.add_argument("--show-output", action="store_true", help="let jobs print to the terminal")
+    rn.add_argument("--no-thread-env", dest="thread_env", action="store_false")
+
+    args = ap.parse_args()
+    if args.cmd == "sweep" and args.command and args.command[0] == "--":
+        args.command = args.command[1:]
+    {"topo": cmd_topo, "sweep": cmd_sweep, "report": cmd_report, "run": cmd_run}[args.cmd](args)
+
+
+if __name__ == "__main__":
+    main()

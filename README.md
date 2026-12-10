@@ -1,0 +1,200 @@
+# cpu-opt
+
+Finds out **why** a program slows down when you run many copies of it at once, and runs your jobs
+pinned to cores in the placement that gives the most throughput. No root needed, no dependencies
+(Python 3.8+).
+
+```bash
+./cpu-opt topo                                   # draw the system: sockets, caches, cores, memory, devices
+./cpu-opt sweep -- ./myjob input.dat             # measure and explain
+./cpu-opt run --jobs jobs.txt --from cpu-opt-results/<timestamp>   # run a job list as recommended
+```
+
+## Seeing the system: `topo`
+
+`topo` draws the machine as a tree, from sockets down to cores, with memory, caches, clocks and the
+devices attached to each part. On this machine:
+
+```
+2 × Intel(R) Xeon(R) CPU E5-2660 v2 @ 2.20GHz
+  Cores    20 physical, 20 hardware threads (SMT off)
+  Clock    1.2–3.0 GHz · base 2.20 GHz · governor ondemand (intel_cpufreq) · turbo on
+  Memory   62.8 GB · 1 NUMA node for 2 sockets: memory is interleaved across sockets, ...
+  Caches   L1d 32 KB per core · L1i 32 KB per core · L2 256 KB per core · L3 25 MB per socket
+
+Machine  20 cores · CPUs 0-19
+├─ Socket 0 · L3 25 MB  10 cores · CPUs 0-9
+│  ◇ NIC eno1*: I350 Gigabit Network Connection · PCI 01:00.0
+│  [ 0] [ 1] [ 2] [ 3] [ 4] [ 5] [ 6] [ 7] [ 8] [ 9]
+└─ Socket 1 · L3 25 MB  10 cores · CPUs 10-19
+   ◆ GPU 0*: Tesla K40m · 11 GB · PCI 82:00.0
+     PCIe Gen1 x8 (max Gen3 x16) — narrower than possible: ...
+   [10] [11] [12] [13] [14] [15] [16] [17] [18] [19]
+```
+
+Levels, from largest to smallest; a level is drawn only where it splits the CPUs, and levels covering
+the same CPUs are merged into one line (here socket = L3):
+
+| level | shown as | example |
+|---|---|---|
+| socket | `Socket N` | every multi-socket server |
+| NUMA node | `NUMA node N · memory (free)` | AMD NPS2/NPS4, Intel SNC, multi-socket with interleaving off |
+| die | `Die N` | CPUs that report several dies per package |
+| L3 group | `L3 group N (CCX) · size` | AMD CCX/CCD: 8 cores (Zen 3+) or 4 (Zen 2) sharing an L3 |
+| L2 cluster | `L2 cluster N · size` | Intel E-core clusters: 4 cores sharing an L2 |
+| core | `[cpu|sibling]` cells | one cell per physical core, its hardware threads joined by `|` |
+
+Below the tree: the NUMA distance matrix (more than one node), GPU-to-GPU links (several NVIDIA GPUs),
+memory slots (run `sudo cpu-opt topo`: uses dmidecode), whether hardware counters are usable, and the
+CPUs that `sweep`/`run` would pick. `cpu-opt topo --json` prints the same as JSON.
+
+Devices (GPUs, NICs, InfiniBand, NVMe, RAID) appear in the group they are attached to. The socket comes
+from the firmware's NUMA information when there is any. Without it (one NUMA node, as on this machine),
+it is inferred from the PCI root bus number, marked `*`: multi-socket servers split bus numbers evenly
+between sockets (with 2 sockets, 0x00-0x7f is socket 0 and 0x80-0xff socket 1). GPU numbers are
+nvidia-smi's (CUDA) indices.
+
+To see how other machines are drawn, build a simulated one:
+
+```bash
+python3 tests/fakesys.py /tmp/fake-epyc epyc      # also: hybrid, snc
+CPU_OPT_SYSROOT=/tmp/fake-epyc ./cpu-opt topo
+```
+
+## How it works
+
+`sweep` runs your command alone, then 2, 4, … N copies at once, in two placements:
+
+* **packed**: fill one socket (L3 cache) before using the next;
+* **spread**: alternate between sockets, and within a socket between L3 groups (CCX/CCD), so copies
+  share an L3 and a memory link as little as possible;
+* **os** (optional, `--layouts packed,spread,os`): no pinning, Linux decides.
+
+Every copy is pinned to its own core(s). For each run it records wall time, CPU time, context switches,
+I/O wait, memory pressure, swapping, thread counts and the actual clock frequency. It then splits each
+slowdown into three factors that multiply up to the total:
+
+| factor | meaning | how it is measured |
+|---|---|---|
+| **clock** | cores run at a lower frequency (turbo drops as more cores are busy) | frequency of the busy cores |
+| **cache/mem** | each copy needs more CPU cycles for the same work: competing for L3 cache, memory bandwidth or the inter-socket link | what remains; confirmed by IPC and LLC misses when hardware counters are available |
+| **waiting** | time not spent running: I/O, locks, swapping, more threads than cores | wall time ÷ CPU time, plus iowait, context switches, pressure stall info |
+
+When the copies fill every core, packed and spread give out the same groups of cores, so that run is done
+once: the plan says `skipped: spread at 20 copies — same cores as packed`, and the report shows the row
+as `= packed (same cores, not rerun)`.
+
+Comparing packed and spread then shows **where** the cache/memory contention is:
+
+* spread faster → contention inside one socket/L3 → spread copies out;
+* both equally slow → machine-wide memory bandwidth → only running fewer copies helps.
+
+Finally it prints the throughput curve (jobs per minute against the number of copies) and recommends
+how many copies to run and how. Often that is fewer than the number of cores.
+
+## Examples (this machine: 2 × Xeon E5-2660 v2, 10 cores and 25 MB L3 per socket)
+
+`examples/` has three test programs (`make -C examples`), one for each kind of contention:
+
+| program | result |
+|---|---|
+| `compute` (registers only) | 20 copies: 1.08× slower, entirely **clock** (2.8 → 2.6 GHz). No contention; use all cores. |
+| `membw` (streams 480 MB) | 20 copies: 9× slower, **cache/mem**, same in both layouts → machine-wide memory bandwidth. 4 copies already give 89% of the maximum throughput. |
+| `ompmix` (OpenMP: serial + compute + memory) | see "Multi-threaded jobs" below |
+| `cachechase` (4 MB working set) | packed 10 copies: 4× slower, spread: 1.45×. Contention in the **L3**: 10 spread copies give **2× the throughput of 20 copies**. |
+
+## Multi-threaded jobs
+
+Give each copy several cores with `--cores-per-job K`. Each copy gets K cores inside one L3 group
+(socket/CCX), and `OMP_NUM_THREADS`, `OPENBLAS_NUM_THREADS`, `MKL_NUM_THREADS` … are set to K, so
+OpenMP/BLAS programs start K threads. A program with its own thread option gets the number through
+`{k}`, e.g. `cpu-opt sweep --cores-per-job 1,2,4 -- ./sim --threads {k}`.
+
+Give a list to find the best split of the machine, e.g. many small copies or a few big ones:
+
+```bash
+./cpu-opt sweep --cores-per-job 1,2,4,10 -- ./examples/ompmix
+```
+
+For each job size it runs one copy alone and then as many copies as fit, and adds a comparison:
+
+```
+JOB SIZES COMPARED
+  One copy alone (how well the program uses more threads):
+    cores   wall s  speedup efficiency busy cores  threads
+        1     6.90    1.00×       100%        1.0        1
+        2     4.02    1.72×        86%        1.9        2
+        4     2.69    2.57×        64%        3.4        4
+       10     1.81    3.81×        38%        7.4       10
+  Best throughput for each job size (all copies running together):
+      1 core × 20 copies  packed       92.3 jobs/min   100%  ##############################
+     2 cores × 10 copies  packed       88.3 jobs/min    96%  #############################
+     4 cores × 5 copies   spread       83.1 jobs/min    90%  ###########################
+    10 cores × 2 copies   spread       61.8 jobs/min    67%  ####################
+```
+
+`ompmix` has a serial part, so one copy gains little from 10 threads; many small copies give the
+most throughput, while bigger copies give each result sooner. The recommendation lists job sizes within
+10% of the best together with how long each job then takes.
+
+Each section also checks the threads: how many of its cores one copy keeps busy, and how many threads
+it starts. It warns when a copy hardly uses more than one core (single-threaded, or ignores
+`OMP_NUM_THREADS`), or starts many more threads than it has cores. Copies whose cores have to span two
+L3 groups (e.g. 5 × 4 cores on two 10-core sockets) are marked `split`.
+
+## Sweep options
+
+```
+--counts 1,2,4,8-10    numbers of copies (default 1, powers of 2, cores per L3, all cores)
+--layouts packed,spread,os
+--cores-per-job K      CPUs per copy (for multi-threaded programs); also sets OMP_NUM_THREADS,
+                       OPENBLAS_NUM_THREADS, MKL_NUM_THREADS ... to K (--no-thread-env to keep yours).
+                       A list (1,2,4,10) compares job sizes.
+--repeat R             repeat every run R times (results get steadier)
+--cooldown S           pause between runs (default 2 s)
+--timeout S            kill a run that takes longer
+--keep-output          keep each copy's stdout (stderr is always kept in logs/)
+--no-perf, --perf-events EV1,EV2
+```
+
+In the command, `{i}` is replaced by the copy number, `{n}` by the number of copies, `{k}` by the cores
+per copy and `{cpus}` by the copy's CPU list, e.g. `cpu-opt sweep -- ./sim --seed {i} --out out{i}.dat`. Use a representative input
+that takes a few seconds or more. Very short runs are dominated by start-up and frequency noise.
+
+Results go to `cpu-opt-results/<timestamp>/results.json`; `cpu-opt report <dir>` prints the analysis again.
+
+## Running jobs
+
+`run` executes one shell command per line of a file (`#` lines are skipped), at most `--slots` at a
+time. Each job is pinned to its own CPU set and the next job starts as soon as a slot is free.
+
+```bash
+cpu-opt run --jobs jobs.txt --slots 10 --layout spread [--cores-per-job K] [--log jobs.tsv]
+cpu-opt run --jobs jobs.txt --from cpu-opt-results/20261210-101500    # use a sweep's recommendation
+```
+
+`{slot}`, `{job}`, `{k}` and `{cpus}` in a command are replaced. The exit code is 1 if any job failed.
+
+## Hardware counters
+
+With `perf` access the report also shows IPC, LLC misses per 1000 instructions (MPKI) and an estimate of
+memory traffic. These show directly whether the cache/mem factor comes from cache misses or from
+bandwidth. Ubuntu blocks this for normal users by default (`kernel.perf_event_paranoid=4`); an admin
+can allow it until the next reboot with:
+
+```bash
+sudo sysctl kernel.perf_event_paranoid=1
+```
+
+Without counters, cache/mem is still measured, as what remains after clock and waiting.
+
+## Notes for this machine
+
+* **Only 1 NUMA node for 2 sockets**: the BIOS probably has *node interleaving* on, so memory is striped
+  across both sockets and about half of all memory accesses cross the inter-socket link. This is why
+  spreading does not help memory-bound programs here. With interleaving off (a BIOS setting), each
+  socket gets its own local memory and spreading would add bandwidth.
+* The `ondemand` governor and turbo make timings vary by a few percent; the report marks runs whose
+  copies varied a lot.
+* No hardware cache partitioning on this CPU (Intel RDT needs Haswell-EP or later), so placement and
+  the number of concurrent copies are the only controls.
