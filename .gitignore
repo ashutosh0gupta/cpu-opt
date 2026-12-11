@@ -1,0 +1,13 @@
+# sweep output
+cpu-opt-results/
+
+# compiled examples
+examples/compute
+examples/membw
+examples/cachechase
+examples/ompmix
+examples/numabw
+
+# Python bytecode
+__pycache__/
+*.pyc
