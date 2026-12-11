@@ -114,9 +114,19 @@ def kill_groups(pids):
 # ----------------------------------------------------------------------------- topology
 
 class Topology:
-    def __init__(self):
+    def __init__(self, sockets=None):
+        """sockets: only use the CPUs of these sockets (the rest of the machine stays in self.full)."""
         self.cpus = sorted(parse_cpulist(read(f"{SYS_CPU}/online", "")) if SYSROOT
                            else os.sched_getaffinity(0))
+        self.full, self.only_sockets = self, None
+        if sockets is not None:
+            self.full = Topology()
+            missing = sorted(set(sockets) - set(self.full.sockets))
+            if missing:
+                raise ValueError(f"no socket {', '.join(map(str, missing))} here (sockets: "
+                                 f"{', '.join(map(str, self.full.sockets))})")
+            self.only_sockets = sorted(sockets)
+            self.cpus = [c for c in self.cpus if self.full.socket[c] in sockets]
         self.socket, self.core_key, l3 = {}, {}, {}
         for c in self.cpus:
             base = f"{SYS_CPU}/cpu{c}/topology"
@@ -234,14 +244,20 @@ class Topology:
             "smt": self.smt,
             "l3_domains": [fmt_cpulist(d) for d in self.domains],
             "numa_nodes": {str(k): fmt_cpulist(v) for k, v in self.numa.items()},
-            "gpus": detect_gpus(self),
+            "gpus": detect_gpus(self.full),
+            "only_sockets": self.only_sockets,
         }
 
 
 def environment_warnings(topo):
     warnings = []
-    if len(topo.numa) == 1 and len(topo.sockets) > 1:
-        warnings.append(f"{len(topo.sockets)} sockets but only 1 NUMA node: the BIOS probably interleaves "
+    nsock = len(topo.full.sockets)
+    if topo.only_sockets and len(topo.only_sockets) < nsock:
+        shared = "memory is interleaved across all sockets, so " if len(topo.numa) == 1 else ""
+        warnings.append(f"Only socket(s) {fmt_cpulist(topo.only_sockets)} are used. The other socket(s) must stay "
+                        f"idle during the sweep: {shared}memory-heavy work there slows these runs down too.")
+    if len(topo.numa) == 1 and nsock > 1:
+        warnings.append(f"{nsock} sockets but only 1 NUMA node: the BIOS probably interleaves "
                         "memory across sockets (\"node interleaving\"), so about half of all memory "
                         "accesses cross the inter-socket link. Turning it off in the BIOS gives "
                         "local memory per socket.")
@@ -566,11 +582,27 @@ def save(path, data):
     os.replace(tmp, path)
 
 
+def socket_topology(spec):
+    """Topology limited to the sockets in spec ("0" or "0,1"; None = all). cpu-opt itself is then
+    bound to those CPUs, so unpinned children (layout os) stay there too."""
+    if spec is None:
+        return Topology()
+    try:
+        topo = Topology(parse_cpulist(str(spec)))
+    except ValueError as e:
+        sys.exit(f"--socket: {e}")
+    if not topo.cpus:
+        sys.exit(f"--socket {spec}: none of its CPUs are available to this process")
+    if not SYSROOT:
+        os.sched_setaffinity(0, topo.cpus)
+    return topo
+
+
 def cmd_sweep(args):
     if not args.command:
         sys.exit("cpu-opt sweep: give the command after --, e.g. cpu-opt sweep -- ./myjob input.dat")
     cmd = " ".join(args.command) if len(args.command) > 1 else args.command[0]
-    topo = Topology()
+    topo = socket_topology(args.socket)
     try:
         ks = sorted(parse_cpulist(str(args.cores_per_job)))
     except ValueError:
@@ -616,7 +648,9 @@ def cmd_sweep(args):
 
     print(f"cpu-opt sweep: {cmd}")
     print(f"  machine : {topo.model}; {len(topo.sockets)} socket(s), {topo.physical_cores()} cores, "
-          f"{len(topo.domains)} L3 domain(s)")
+          f"{len(topo.domains)} L3 domain(s)"
+          + (f" — only socket {fmt_cpulist(topo.only_sockets)} (CPUs {fmt_cpulist(topo.cpus)})"
+             if topo.only_sockets else ""))
     if len(ks) == 1:
         print(f"  plan    : {len(plan)} runs, copies {fmt_counts(counts_for[ks[0]])}, layouts {', '.join(layouts)}, "
               f"{ks[0]} core(s) per copy")
@@ -857,7 +891,8 @@ def print_report(data):
     print(f"Command : {data['command']}")
     t = data["topology"]
     print(f"Machine : {t['model']}; {t['sockets']} socket(s), {t['physical_cores']} cores, "
-          f"L3 domains {' | '.join(t['l3_domains'])}")
+          f"L3 domains {' | '.join(t['l3_domains'])}"
+          + (f" (only socket {fmt_cpulist(t['only_sockets'])})" if t.get("only_sockets") else ""))
     if not data.get("perf_events"):
         print(f"Counters: none ({data.get('perf_reason')}). IPC/LLC columns are empty; the cache/memory "
               "factor is inferred.")
@@ -920,7 +955,8 @@ def print_report(data):
                   f"and each job takes {alt['wall']:.1f} s instead of {best['wall']:.1f} s"
                   + (f" — {sooner:.1f}× sooner per result." if sooner > 1.05 else "."))
         print(f"  Run a job list this way:\n    cpu-opt run --jobs JOBS.txt --slots {best['n']} "
-              f"--layout {layout} --cores-per-job {best['k']}")
+              f"--layout {layout} --cores-per-job {best['k']}"
+              + (f" --socket {fmt_cpulist(t['only_sockets'])}" if t.get("only_sockets") else ""))
         if best["slots"] and best["slots"][0]:
             print(f"  CPU sets: {'  '.join(best['slots'][:12])}{' ...' if len(best['slots']) > 12 else ''}")
 
@@ -1063,8 +1099,8 @@ def cmd_report(args):
 # ----------------------------------------------------------------------------- run
 
 def cmd_run(args):
-    topo = Topology()
     n, layout, k = args.slots, args.layout, args.cores_per_job
+    sockets, rec = args.socket, None
     if args.from_results:
         path = args.from_results if args.from_results.endswith(".json") else \
             os.path.join(args.from_results, "results.json")
@@ -1073,6 +1109,11 @@ def cmd_run(args):
             rec = recommend(summarize(saved["batches"], saved.get("identical", [])))
         if not rec:
             sys.exit(f"no usable runs in {path}")
+        swept = saved["topology"].get("only_sockets")
+        if swept and sockets is None:
+            sockets = fmt_cpulist(swept)
+    topo = socket_topology(sockets)
+    if rec:
         best = rec[0]
         n = n or best["n"]
         layout = best["layout"] if best["layout"] != "baseline" else "spread"
@@ -1085,7 +1126,8 @@ def cmd_run(args):
         sys.exit("no jobs given")
     slots = topo.slots(n, k, layout)
     env = thread_env(k, args.thread_env)
-    print(f"cpu-opt run: {len(jobs)} jobs, {n} at a time, {layout} layout, {k} core(s) each")
+    print(f"cpu-opt run: {len(jobs)} jobs, {n} at a time, {layout} layout, {k} core(s) each"
+          + (f", socket {fmt_cpulist(topo.only_sockets)} only" if topo.only_sockets else ""))
     if layout != "os":
         print(f"  CPU sets: {'  '.join(fmt_cpulist(s) for s in slots)}")
     log = open(args.log, "w") if args.log else None
@@ -1739,6 +1781,8 @@ def main():
     sw.add_argument("--cores-per-job", default="1",
                     help="CPUs (threads) given to each copy (default 1). A list such as 1,2,4,10 sweeps "
                          "each and compares them: few big copies or many small ones")
+    sw.add_argument("--socket", help="use only this socket's CPUs, e.g. 0 or 0,1 (default: all). The other "
+                                     "sockets should stay idle: they share memory bandwidth")
     sw.add_argument("--repeat", type=int, default=1, help="repeat the whole sweep R times (default 1)")
     sw.add_argument("--cooldown", type=float, default=2.0, help="seconds of pause between runs (default 2)")
     sw.add_argument("--timeout", type=float, default=0, help="kill a run after this many seconds")
@@ -1761,6 +1805,8 @@ def main():
     rn.add_argument("--slots", type=int, help="jobs at a time (default: one per physical core)")
     rn.add_argument("--layout", default="spread", choices=LAYOUTS)
     rn.add_argument("--cores-per-job", type=int, default=1)
+    rn.add_argument("--socket", help="run only on this socket's CPUs, e.g. 1 (default: all, or the "
+                                     "socket a --from sweep used)")
     rn.add_argument("--from", dest="from_results", help="take slots/layout from a sweep's recommendation")
     rn.add_argument("--log", help="write a TSV log of every job")
     rn.add_argument("--show-output", action="store_true", help="let jobs print to the terminal")

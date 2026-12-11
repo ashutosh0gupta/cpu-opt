@@ -150,6 +150,7 @@ L3 groups (e.g. 5 × 4 cores on two 10-core sockets) are marked `split`.
 --cores-per-job K      CPUs per copy (for multi-threaded programs); also sets OMP_NUM_THREADS,
                        OPENBLAS_NUM_THREADS, MKL_NUM_THREADS ... to K (--no-thread-env to keep yours).
                        A list (1,2,4,10) compares job sizes.
+--socket S             use only socket S's CPUs (e.g. 0, or 0,1); see "One socket at a time" below
 --repeat R             repeat every run R times (results get steadier)
 --cooldown S           pause between runs (default 2 s)
 --timeout S            kill a run that takes longer
@@ -163,13 +164,31 @@ that takes a few seconds or more. Very short runs are dominated by start-up and 
 
 Results go to `cpu-opt-results/<timestamp>/results.json`; `cpu-opt report <dir>` prints the analysis again.
 
+## One socket at a time
+
+`--socket N` limits a sweep (or `run`) to the CPUs of socket N, e.g. to compare the sockets or to plan
+jobs for one socket while the other is used for something else:
+
+```bash
+cpu-opt sweep --socket 0 -- ./myjob input.dat
+cpu-opt sweep --socket 1 -- ./myjob input.dat
+cpu-opt run --jobs jobs.txt --from cpu-opt-results/<timestamp>    # stays on the swept socket
+```
+
+The other sockets are not independent: they share memory bandwidth, and with node interleaving on (one
+NUMA node) every socket uses the memory of all sockets. On this machine, 10 `membw` copies on socket 0
+took 5.6 s with socket 1 idle and 10.1 s with socket 1 running the same program; a cache-bound program
+(`cachechase`) slowed down only 7%. So keep the other sockets idle during a per-socket sweep, and use a
+whole-machine sweep to plan jobs that run on all sockets at once. Unpinned copies (`--layouts os`) also
+stay on the chosen socket.
+
 ## Running jobs
 
 `run` executes one shell command per line of a file (`#` lines are skipped), at most `--slots` at a
 time. Each job is pinned to its own CPU set and the next job starts as soon as a slot is free.
 
 ```bash
-cpu-opt run --jobs jobs.txt --slots 10 --layout spread [--cores-per-job K] [--log jobs.tsv]
+cpu-opt run --jobs jobs.txt --slots 10 --layout spread [--cores-per-job K] [--socket N] [--log jobs.tsv]
 cpu-opt run --jobs jobs.txt --from cpu-opt-results/20261210-101500    # use a sweep's recommendation
 ```
 
