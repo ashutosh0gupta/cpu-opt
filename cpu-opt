@@ -2205,6 +2205,140 @@ def cmd_topo(args):
         print(f"  {layout:<7} {'  '.join(fmt_cpulist(s) for s in pick.slots(n, 1, layout))}")
 
 
+# ----------------------------------------------------------------------------- slices (for root)
+
+SLICE_PREFIX = "l3slice"        # groups made by "cpu-opt slices create"; remove touches only these
+
+
+def slice_groups():
+    return sorted((n for n in os.listdir(RESCTRL) if n.startswith(SLICE_PREFIX) and n[len(SLICE_PREFIX):].isdigit()),
+                  key=lambda n: int(n[len(SLICE_PREFIX):])) if os.path.isdir(RESCTRL) else []
+
+
+def ensure_resctrl(dry_run):
+    """Mount resctrl if the CPU supports it and it is not mounted yet. Exits with the reason otherwise."""
+    if os.path.isdir(f"{RESCTRL}/info/L3"):
+        return
+    if not SYSROOT and "resctrl" in (read("/proc/filesystems", "") or "") and not os.path.exists(f"{RESCTRL}/schemata"):
+        print(f"mount -t resctrl resctrl {RESCTRL}")
+        if not dry_run:
+            r = subprocess.run(["mount", "-t", "resctrl", "resctrl", RESCTRL])
+            if r.returncode != 0:
+                sys.exit("could not mount resctrl")
+        if os.path.isdir(f"{RESCTRL}/info/L3") or dry_run:
+            return
+    reason = L3Slices.unavailable()
+    sys.exit(f"cannot slice the L3 here: {reason or 'resctrl offers no L3 allocation'}")
+
+
+def plan_slices(topo, count, full_mask, min_bits, ids):
+    """count slices per L3: slice j gets the j-th share of every L3's cores (both threads of a core
+    together) and the j-th share of its ways. Returns [(cpus, {cache id: mask})]."""
+    ways = bin(full_mask).count("1")
+    shift = (full_mask & -full_mask).bit_length() - 1
+    if ways // count < min_bits:
+        raise ValueError(f"{count} slices of {ways} ways give {ways // count} ways each; the CPU needs at least {min_bits}")
+    widths = [ways // count + (1 if j < ways % count else 0) for j in range(count)]
+    starts = [sum(widths[:j]) for j in range(count)]
+    slices = [(set(), {}) for _ in range(count)]
+    for d in topo.domains:
+        cores = []                                   # each core's hardware threads, in CPU order
+        for c in d:
+            if topo.is_primary(c):
+                cores.append(topo.cores[topo.core_key[c]])
+        if len(cores) < count:
+            raise ValueError(f"the L3 of CPUs {fmt_cpulist(d)} has only {len(cores)} cores for {count} slices")
+        cid = l3_cache_id(d[0], topo, ids)
+        per, extra = divmod(len(cores), count)
+        i = 0
+        for j in range(count):
+            n = per + (1 if j < extra else 0)
+            for core in cores[i:i + n]:
+                slices[j][0].update(core)
+            i += n
+            slices[j][1][cid] = ((1 << widths[j]) - 1) << (shift + starts[j])
+    return slices
+
+
+def cmd_slices(args):
+    topo = Topology()
+    if args.action in (None, "show"):
+        rs = RootSlices.read(topo)
+        if not rs:
+            reason = L3Slices.unavailable()
+            print("No L3 slices are set." + (f" ({reason})" if reason and "root" not in reason else ""))
+            return
+        for line in rs.lines():
+            print(line)
+        return
+    if not args.dry_run and not SYSROOT and os.geteuid() != 0:
+        sys.exit(f"cpu-opt slices {args.action}: run it as root (sudo), or add --dry-run to see what it would do")
+    act = "would " if args.dry_run else ""
+
+    def rmdir(name):
+        print(f"{act}remove {RESCTRL}/{name}")
+        if not args.dry_run:
+            try:
+                os.rmdir(f"{RESCTRL}/{name}")       # its programs go back to the default group
+            except OSError:
+                if not SYSROOT:
+                    raise
+                shutil.rmtree(f"{RESCTRL}/{name}")  # a simulated resctrl tree is a plain folder
+
+    if args.action == "remove":
+        old = slice_groups()
+        if not old:
+            print(f"No slices made by cpu-opt (groups {SLICE_PREFIX}*) are set.")
+            return
+        for name in old:
+            rmdir(name)
+        print(f"{'Would remove' if args.dry_run else 'Removed'} {plural(len(old), 'slice')}: programs on those CPUs "
+              "use the whole L3 again.")
+        return
+
+    # create
+    if args.count is None or args.count < 1:
+        sys.exit("cpu-opt slices create N: give the number of slices per L3, e.g. 5")
+    ensure_resctrl(args.dry_run)
+    info = f"{RESCTRL}/info/L3"
+    full = int(read(f"{info}/cbm_mask", "fffff") or "fffff", 16)
+    min_bits = int(read(f"{info}/min_cbm_bits", "1") or "1")
+    closids = int(read(f"{info}/num_closids", "16") or "16")
+    ids = list(l3_masks(RESCTRL)) or list(range(len(topo.domains)))
+    try:
+        slices = plan_slices(topo, args.count, full, min_bits, ids)
+    except ValueError as e:
+        sys.exit(f"cpu-opt slices create {args.count}: {e}")
+    others = [n for n in os.listdir(RESCTRL) if os.path.isdir(f"{RESCTRL}/{n}") and n not in
+              ("info", "mon_groups", "mon_data") and n not in slice_groups()] if os.path.isdir(RESCTRL) else []
+    if args.count + len(others) > closids - 1:
+        sys.exit(f"cpu-opt slices create {args.count}: the CPU has only {closids - 1} cache classes to give out"
+                 + (f", and other groups use {len(others)} ({', '.join(others)})" if others else ""))
+    for name in slice_groups():                     # replace slices made earlier
+        rmdir(name)
+    for j, (cpus, masks) in enumerate(slices):
+        path = f"{RESCTRL}/{SLICE_PREFIX}{j}"
+        schemata = "L3:" + ";".join(f"{cid}={masks.get(cid, full):x}" for cid in ids)
+        print(f"{act}create {path}: CPUs {fmt_cpulist(cpus)}, {schemata}")
+        if args.dry_run:
+            continue
+        os.makedirs(path, exist_ok=True)
+        try:
+            with open(f"{path}/schemata", "w") as f:
+                f.write(schemata + "\n")
+            with open(f"{path}/cpus_list", "w") as f:
+                f.write(fmt_cpulist(cpus) + "\n")
+        except OSError as e:
+            sys.exit(f"resctrl refused it: {read(f'{RESCTRL}/info/last_cmd_status', '') or e}")
+    if not args.dry_run:
+        print()
+        rs = RootSlices.read(topo)
+        for line in rs.lines() if rs else []:
+            print(line)
+        print("\nPrograms pinned to these CPUs now use their slice (cpu-opt run pins every job). "
+              "This lasts until reboot or 'cpu-opt slices remove'.")
+
+
 # ----------------------------------------------------------------------------- main
 
 def main():
@@ -2250,6 +2384,15 @@ def main():
     sw.add_argument("--keep-output", action="store_true", help="save each copy's stdout in logs/")
     sw.add_argument("command", nargs=argparse.REMAINDER)
 
+    sl = sub.add_parser("slices", help="show, or as root create/remove, L3 cache slices tied to cores",
+                        description="Slices the L3 cache by core with Intel CAT / AMD L3 QoS (resctrl). "
+                                    "'create N' splits every L3's cores and cache ways into N equal slices; "
+                                    "programs on those cores then use only their slice, with no root needed "
+                                    "to use them. Needs root to create or remove; lasts until reboot.")
+    sl.add_argument("action", nargs="?", choices=("show", "create", "remove"), help="default: show")
+    sl.add_argument("count", nargs="?", type=int, help="for create: slices per L3, e.g. 5")
+    sl.add_argument("--dry-run", action="store_true", help="print what would be done, change nothing")
+
     rp = sub.add_parser("report", help="print the analysis of a saved sweep")
     rp.add_argument("dir", help="results directory or results.json")
 
@@ -2281,7 +2424,8 @@ def main():
     args = ap.parse_args()
     if args.cmd == "sweep" and args.command and args.command[0] == "--":
         args.command = args.command[1:]
-    {"topo": cmd_topo, "sweep": cmd_sweep, "report": cmd_report, "run": cmd_run}[args.cmd](args)
+    {"topo": cmd_topo, "sweep": cmd_sweep, "report": cmd_report, "run": cmd_run,
+     "slices": cmd_slices}[args.cmd](args)
 
 
 if __name__ == "__main__":

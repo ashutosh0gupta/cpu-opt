@@ -216,21 +216,41 @@ the hardware (the copies run on the real cores; the cache is not actually sliced
 
 `--l3-slices` needs root every time. Instead, an admin can slice the L3 once, per core, and then
 everyone's programs on those cores use the slices: no root and no options needed, only pinning, which
-`cpu-opt run` does anyway. For example, 2 cores per socket share 4 of 20 ways:
+`cpu-opt run` does anyway.
+
+```bash
+sudo cpu-opt slices create 5     # every L3: its cores and cache ways split into 5 equal slices
+cpu-opt slices                   # show them (no root needed)
+sudo cpu-opt slices remove       # back to the whole L3 for everyone
+```
+
+On a machine like this one (2 sockets, 10 cores and 20 L3 ways each) `create 5` gives every 2 cores
+their own 4 ways (~5 MB) of their socket's L3:
+
+```
+l3slice0: CPUs 0-1,10-11 — 4 of 20 ways (ways 0-3, ~5.0 MB)
+l3slice1: CPUs 2-3,12-13 — 4 of 20 ways (ways 4-7, ~5.0 MB)
+...
+```
+
+`create` mounts resctrl if needed, keeps both hardware threads of a core in one slice, shares out
+uneven numbers fairly (10 cores and 20 ways in 3 slices: 4+3+3 cores, 7+7+6 ways) and replaces slices
+it made before. It and `remove` only touch the groups it makes (`l3slice*`). `--dry-run` prints what
+they would do. The slices apply to everything that runs on those cores, and disappear at reboot: to
+keep them, add `@reboot /path/to/cpu-opt slices create 5` to root's crontab.
+
+By hand, `create 5` is the same as:
 
 ```bash
 sudo mount -t resctrl resctrl /sys/fs/resctrl
 cd /sys/fs/resctrl
 for j in 0 1 2 3 4; do
-  sudo mkdir slice$j
+  sudo mkdir l3slice$j
   m=$(printf %x $(( 0xf << (4*j) )))
-  echo "L3:0=$m;1=$m" | sudo tee slice$j/schemata                                     # ways 4j..4j+3
-  echo "$((2*j)),$((2*j+1)),$((10+2*j)),$((11+2*j))" | sudo tee slice$j/cpus_list     # their cores
+  echo "L3:0=$m;1=$m" | sudo tee l3slice$j/schemata                                     # ways 4j..4j+3
+  echo "$((2*j)),$((2*j+1)),$((10+2*j)),$((11+2*j))" | sudo tee l3slice$j/cpus_list     # their cores
 done
 ```
-
-The slices apply to everything that runs on those cores, and disappear at reboot (put the setup in a
-boot script). Keep both hardware threads of a core in the same slice.
 
 cpu-opt reads them without root:
 
