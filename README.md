@@ -155,6 +155,8 @@ L3 groups (e.g. 5 × 4 cores on two 10-core sockets) are marked `split`.
                        default every copy gets whole physical cores: otherwise packed would fill both
                        threads of every core in an L3 group before moving on, and packed vs spread
                        would also compare sharing a core, not only sharing an L3
+--per-l3 N             at most N copies per L3 group; see "Sharing the L3" below
+--l3-slices            also run shared-L3 placements with the L3 sliced between the copies (needs CAT + root)
 --repeat R             repeat every run R times (results get steadier)
 --cooldown S           pause between runs (default 2 s)
 --timeout S            kill a run that takes longer
@@ -188,13 +190,35 @@ took 5.6 s with socket 1 idle and 10.1 s with socket 1 running the same program;
 whole-machine sweep to plan jobs that run on all sockets at once. Unpinned copies (`--layouts os`) also
 stay on the chosen socket. `--socket` and `--smt` are saved with the results, and `run --from` uses them.
 
+## Sharing the L3: `--per-l3` and `--l3-slices`
+
+Copies that share an L3 cache can evict each other's data. There are two ways to limit that:
+
+* **`--per-l3 N`** (works everywhere, no root): at most N copies per L3 group (socket, or CCX on AMD),
+  so each copy gets a bigger share of the cache. Packed then fills N cores of an L3 group before moving to
+  the next. `run` takes the same option, and `run --from` uses the sweep's value.
+* **`--l3-slices`**: real cache partitioning. Copies that share an L3 each get their own equal part of
+  it (a set of cache *ways*), so they cannot evict each other at all. `sweep --l3-slices` repeats every
+  placement where copies share an L3 with the cache sliced (rows `packed-sliced`, `spread-sliced`) and
+  compares: `shared/sliced wall 1.30 — sliced is faster` means the copies were evicting each other's data;
+  slower means a copy needs more than its slice. The recommendation chooses slicing only if it gives at
+  least 5% more throughput, and `run --l3-slices` (or `run --from`) applies it to a job list.
+
+  This needs Intel Cache Allocation Technology (Xeon E5 v4 / Broadwell and later, some E5 v3) or AMD L3
+  QoS (Zen 2 and later), the kernel's resctrl filesystem
+  (`sudo mount -t resctrl resctrl /sys/fs/resctrl`), and root. `cpu-opt topo` says whether it is
+  available. The rest of the machine keeps using the whole cache.
+
+`tests/fakesys.py ... cat` builds a simulated machine with a resctrl folder, to try `--l3-slices` without
+the hardware (the copies run on the real cores; the cache is not actually sliced).
+
 ## Running jobs
 
 `run` executes one shell command per line of a file (`#` lines are skipped), at most `--slots` at a
 time. Each job is pinned to its own CPU set and the next job starts as soon as a slot is free.
 
 ```bash
-cpu-opt run --jobs jobs.txt --slots 10 --layout spread [--cores-per-job K] [--socket N] [--smt] [--log jobs.tsv]
+cpu-opt run --jobs jobs.txt --slots 10 --layout spread [--cores-per-job K] [--socket N] [--smt] [--per-l3 N] [--l3-slices] [--log jobs.tsv]
 cpu-opt run --jobs jobs.txt --from cpu-opt-results/20261210-101500    # use a sweep's recommendation
 ```
 
@@ -221,5 +245,5 @@ Without counters, cache/mem is still measured, as what remains after clock and w
   socket gets its own local memory and spreading would add bandwidth.
 * The `ondemand` governor and turbo make timings vary by a few percent; the report marks runs whose
   copies varied a lot.
-* No hardware cache partitioning on this CPU (Intel RDT needs Haswell-EP or later), so placement and
-  the number of concurrent copies are the only controls.
+* No hardware cache partitioning on this CPU (no `cat_l3` flag), so `--l3-slices` is not available here;
+  placement, `--per-l3` and the number of concurrent copies are the controls.

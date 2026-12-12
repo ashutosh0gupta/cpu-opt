@@ -36,6 +36,7 @@ PERF_EVENTS = ("task-clock", "cycles", "instructions", "cache-references", "cach
 WRAPPER_COMMS = ("sh", "dash", "bash", "perf")
 LAYOUTS = ("packed", "spread", "os")
 SYS_PCI = SYSROOT + "/sys/bus/pci/devices"
+RESCTRL = SYSROOT + "/sys/fs/resctrl"   # Intel RDT / AMD PQoS: cache allocation
 PCI_VENDORS = {"0x10de": "NVIDIA", "0x1002": "AMD", "0x8086": "Intel"}
 BMC_VENDORS = {"0x1a03", "0x102b"}     # ASPEED / Matrox management graphics, not accelerators
 SIGNIFICANT = 1.03      # factors below this are treated as noise
@@ -120,6 +121,7 @@ class Topology:
         self.cpus = sorted(parse_cpulist(read(f"{SYS_CPU}/online", "")) if SYSROOT
                            else os.sched_getaffinity(0))
         self.full, self.only_sockets, self.no_smt = self, None, False
+        self.per_l3 = None          # at most this many copies per L3 domain (set by --per-l3)
         if sockets is not None or not smt:
             self.full = Topology()
         if sockets is not None:
@@ -191,10 +193,27 @@ class Topology:
     def physical_cores(self):
         return len(self.cores)
 
-    def _domain_queues(self):
-        # one physical core (first hardware thread) before any SMT sibling
-        return [[c for c in d if self.is_primary(c)] + [c for c in d if not self.is_primary(c)]
-                for d in self.domains]
+    def _domain_queues(self, k=1):
+        # one physical core (first hardware thread) before any SMT sibling; with per_l3, only room
+        # for that many k-CPU copies in each domain
+        queues = [[c for c in d if self.is_primary(c)] + [c for c in d if not self.is_primary(c)]
+                  for d in self.domains]
+        return [q[:self.per_l3 * k] for q in queues] if self.per_l3 else queues
+
+    def capacity(self, k):
+        """How many k-CPU copies fit at once: one per k physical cores, or with per_l3 at most
+        that many in each L3 domain."""
+        if not self.per_l3:
+            return max(1, self.physical_cores() // k)
+        return sum(min(self.per_l3, sum(1 for c in d if self.is_primary(c)) // k) for d in self.domains)
+
+    def copies_per_l3(self, slots):
+        """Largest number of copies (by their first CPU) in one L3 domain."""
+        counts = defaultdict(int)
+        for sl in slots:
+            if sl:
+                counts[self.domain_of(sl[0])] += 1
+        return max(counts.values(), default=0)
 
     def slots(self, n, k, layout):
         """n CPU sets of k CPUs each. Wraps around (oversubscribes) if there are too few CPUs."""
@@ -202,10 +221,10 @@ class Topology:
             return [None] * n
         if layout == "packed":
             # fill domains in order, but start a slot in the next domain rather than split it
-            result, queues = [], self._domain_queues()
+            result, queues = [], self._domain_queues(k)
             for _ in range(n):
                 if not any(queues):
-                    queues = self._domain_queues()
+                    queues = self._domain_queues(k)
                 d = next((j for j, q in enumerate(queues) if len(q) >= k), None)
                 if d is not None:
                     slot = queues[d][:k]
@@ -214,7 +233,7 @@ class Topology:
                     slot = []
                     while len(slot) < k:
                         if not any(queues):
-                            queues = self._domain_queues()
+                            queues = self._domain_queues(k)
                         q = next(q for q in queues if q)
                         slot.append(q.pop(0))
                 result.append(slot)
@@ -222,13 +241,13 @@ class Topology:
         # spread: every slot goes to the socket with the most free CPUs, and within it to the L3
         # domain with the most free CPUs, so load, memory bandwidth and cache pressure stay balanced.
         # A slot's own CPUs stay together in one domain.
-        queues = self._domain_queues()
+        queues = self._domain_queues(k)
         result = []
         for _ in range(n):
             slot = []
             while len(slot) < k:
                 if not any(queues):
-                    queues = self._domain_queues()
+                    queues = self._domain_queues(k)
                 sock_free = defaultdict(int)
                 for j, q in enumerate(queues):
                     sock_free[self.socket[self.domains[j][0]]] += len(q)
@@ -252,6 +271,7 @@ class Topology:
             "gpus": detect_gpus(self.full),
             "only_sockets": self.only_sockets,
             "no_smt": self.no_smt,
+            "per_l3": self.per_l3,
         }
 
 
@@ -281,6 +301,144 @@ def environment_warnings(topo):
         warnings.append(f"The machine is not idle (about {busy:.1f} CPUs busy with other work); that will "
                         "distort the measurements.")
     return warnings
+
+
+# ----------------------------------------------------------------------------- L3 slicing
+
+class L3Slices:
+    """Gives copies that share an L3 cache separate, equal parts (ways) of it, using Intel CAT /
+    AMD L3 QoS through the kernel's resctrl filesystem. Resctrl group j holds the j-th copy of
+    every L3 cache, so the number of groups is the most copies any one L3 has."""
+
+    @staticmethod
+    def unavailable():
+        """None if L3 slicing can be used here, else the reason."""
+        flags = next((l.split(":", 1)[1].split() for l in (read(f"{SYSROOT}/proc/cpuinfo", "") or "").splitlines()
+                      if l.startswith("flags")), [])
+        if os.path.isdir(f"{RESCTRL}/info/L3"):
+            if not os.access(RESCTRL, os.W_OK):
+                return "needs root: only root can create resctrl groups (run cpu-opt with sudo)"
+            return None
+        if os.path.isdir(f"{RESCTRL}/info/L3CODE"):
+            return ("resctrl is mounted with code/data prioritisation (cdp); remount it without: "
+                    "sudo umount /sys/fs/resctrl && sudo mount -t resctrl resctrl /sys/fs/resctrl")
+        if "cat_l3" not in flags:
+            return ("this CPU cannot slice its L3 cache: no Intel CAT / AMD L3 QoS ('cat_l3' is not among "
+                    "the CPU flags). Intel Xeon E5 v4 (Broadwell) and later, some E5 v3, and AMD Zen 2 and "
+                    "later have it")
+        if not os.path.exists(f"{RESCTRL}/schemata"):
+            return "resctrl is not mounted; an admin can run: sudo mount -t resctrl resctrl /sys/fs/resctrl"
+        return "resctrl offers no L3 allocation on this machine"
+
+    def __init__(self, topo):
+        info = f"{RESCTRL}/info/L3"
+        self.topo = topo
+        self.full_mask = int(read(f"{info}/cbm_mask", "0"), 16)
+        self.shift = (self.full_mask & -self.full_mask).bit_length() - 1
+        self.ways = bin(self.full_mask).count("1")
+        self.min_bits = int(read(f"{info}/min_cbm_bits", "1"))
+        self.closids = int(read(f"{info}/num_closids", "16"))
+        line = next((l.strip() for l in (read(f"{RESCTRL}/schemata", "") or "").splitlines()
+                     if l.strip().startswith("L3:")), "L3:")
+        self.ids = [int(part.split("=")[0]) for part in line[3:].split(";") if "=" in part]
+        self.groups = []
+
+    def cache_id(self, cpu):
+        base = f"{SYS_CPU}/cpu{cpu}/cache"
+        for idx in sorted(os.listdir(base)) if os.path.isdir(base) else []:
+            if read(f"{base}/{idx}/level") == "3":
+                cid = read(f"{base}/{idx}/id")
+                if cid and cid.isdigit():
+                    return int(cid)
+        full = self.topo.full                          # no id file: resctrl numbers L3s in order
+        pos = full.domain_of(cpu)
+        return self.ids[pos] if pos < len(self.ids) else pos
+
+    def l3_mb(self, cpu):
+        for c in cpu_caches(cpu):
+            if c[0] == 3:
+                return c[2] / 1024
+        return None
+
+    def plan(self, slots):
+        """(group of each slot, {cache id: mask} for each group, ways of each slot).
+        Raises ValueError when the slots cannot be sliced."""
+        by_cache = defaultdict(list)
+        for i, sl in enumerate(slots):
+            if not sl:
+                raise ValueError("unpinned copies (layout os) cannot get their own part of the L3")
+            ids = {self.cache_id(c) for c in sl}
+            if len(ids) > 1:
+                raise ValueError(f"copy {i} (CPUs {fmt_cpulist(sl)}) spans two L3 caches")
+            by_cache[ids.pop()].append(i)
+        ngroups = max(len(v) for v in by_cache.values())
+        if ngroups > self.closids - 1:
+            raise ValueError(f"{ngroups} copies share one L3, but the CPU has only {self.closids - 1} "
+                             "cache classes to give out")
+        masks, group, ways = [{} for _ in range(ngroups)], [0] * len(slots), [0] * len(slots)
+        for cid, members in by_cache.items():
+            width = self.ways // len(members)
+            if width < self.min_bits:
+                raise ValueError(f"{len(members)} copies share L3 {cid}: its {self.ways} ways give each "
+                                 f"{width}, the CPU needs at least {self.min_bits}")
+            for j, i in enumerate(members):
+                w = width if j < len(members) - 1 else self.ways - j * width   # last takes the rest
+                masks[j][cid] = ((1 << w) - 1) << (self.shift + j * width)
+                group[i], ways[i] = j, w
+        return group, masks, ways
+
+    def create(self, slots):
+        """Make the resctrl groups for these slots; returns each slot's tasks file and its ways."""
+        group, masks, ways = self.plan(slots)
+        self.remove()
+        try:
+            for j, gm in enumerate(masks):
+                path = f"{RESCTRL}/cpu-opt-{os.getpid()}-{j}"
+                try:
+                    os.mkdir(path)
+                except FileExistsError:
+                    pass
+                except OSError as e:
+                    raise ValueError(f"cannot create resctrl group {path}: {e.strerror} (all cache classes "
+                                     "in use by other groups?)")
+                self.groups.append(path)
+                line = "L3:" + ";".join(f"{cid}={gm.get(cid, self.full_mask):x}" for cid in self.ids)
+                try:
+                    with open(f"{path}/schemata", "w") as f:
+                        f.write(line + "\n")
+                except OSError:
+                    status = read(f"{RESCTRL}/info/last_cmd_status", "")
+                    raise ValueError(f"resctrl refused '{line}': {status}")
+        except BaseException:
+            self.remove()
+            raise
+        return [f"{self.groups[g]}/tasks" for g in group], ways
+
+    def remove(self):
+        for path in self.groups:
+            try:
+                os.rmdir(path)              # its tasks go back to the default group
+            except OSError:
+                if SYSROOT:                 # a simulated resctrl tree is a plain folder
+                    shutil.rmtree(path, ignore_errors=True)
+        self.groups = []
+
+    def describe(self, slots, ways):
+        """'CPUs 0: 10 of 20 ways (~12.5 MB)' style text, one entry per distinct size."""
+        sizes = defaultdict(list)
+        for sl, w in zip(slots, ways):
+            sizes[w].append(sl[0])
+        out = []
+        for w, cpus in sorted(sizes.items(), reverse=True):
+            mb = self.l3_mb(cpus[0])
+            out.append(f"{plural(len(cpus), 'copy').replace('copys', 'copies')} × {w} of {self.ways} ways"
+                       + (f" (~{mb * w / self.ways:.1f} MB)" if mb else ""))
+        return ", ".join(out)
+
+
+def sliced(layout):
+    """'packed-sliced' -> ('packed', True)"""
+    return (layout[:-7], True) if layout.endswith("-sliced") else (layout, False)
 
 
 # ----------------------------------------------------------------------------- perf
@@ -477,13 +635,20 @@ def thread_env(k, enabled):
     return env
 
 
-def spawn(argv, cpus, env, stdout, stderr):
+def spawn(argv, cpus, env, stdout, stderr, tasks=None):
+    """Start argv pinned to cpus and, with tasks (a resctrl group's tasks file), in that L3 slice:
+    both happen in the child before exec, so the program never runs outside them."""
+    def setup():
+        if cpus:
+            os.sched_setaffinity(0, cpus)
+        if tasks:
+            with open(tasks, "w") as f:
+                f.write(str(os.getpid()))
     return subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=stdout, stderr=stderr, env=env,
-                            start_new_session=True,
-                            preexec_fn=(lambda: os.sched_setaffinity(0, cpus)) if cpus else None)
+                            start_new_session=True, preexec_fn=setup if cpus or tasks else None)
 
 
-def run_batch(cmd, slots, k, args, perf_events, out_dir, tag, topo):
+def run_batch(cmd, slots, k, args, perf_events, out_dir, tag, topo, tasks=None):
     n = len(slots)
     env = thread_env(k, args.thread_env)
     procs = {}
@@ -498,7 +663,7 @@ def run_batch(cmd, slots, k, args, perf_events, out_dir, tag, topo):
             with open(os.path.join(out_dir, "logs", f"{tag}_{i}.err"), "w") as err:
                 out = open(os.path.join(out_dir, "logs", f"{tag}_{i}.out"), "w") \
                     if args.keep_output else subprocess.DEVNULL
-                p = spawn(argv, cpus, env, out, err)
+                p = spawn(argv, cpus, env, out, err, tasks[i] if tasks else None)
                 if out is not subprocess.DEVNULL:
                     out.close()
             procs[p.pid] = {"i": i, "cpus": cpus, "start": time.monotonic(), "perf": perf_file, "p": p}
@@ -563,7 +728,7 @@ def _reap(procs, remaining):
 
 
 def default_counts(topo, k, compact=False):
-    maxn = max(1, topo.physical_cores() // k)
+    maxn = topo.capacity(k)
     if compact:     # several job sizes: alone, one socket's worth, everything that fits, all cores
         per_socket = max(1, min(sum(1 for c in topo.cpus if topo.socket[c] == s and topo.is_primary(c))
                                 for s in topo.sockets) // k)
@@ -574,9 +739,11 @@ def default_counts(topo, k, compact=False):
         counts.add(p)
         p *= 2
     per_domain = min(sum(1 for c in d if topo.is_primary(c)) for d in topo.domains) // k
+    if topo.per_l3:
+        per_domain = min(per_domain, topo.per_l3)
     if 1 <= per_domain <= maxn:
         counts.add(per_domain)
-    if topo.smt:
+    if topo.smt and not topo.per_l3:
         counts.add(len(topo.cpus) // k)
     return sorted(counts)
 
@@ -612,6 +779,16 @@ def cmd_sweep(args):
     # One argument: a shell command line, so pipes, redirections and ';' work.
     cmd = shlex.join(args.command) if len(args.command) > 1 else args.command[0]
     topo = socket_topology(args.socket, smt=args.smt)
+    if args.per_l3 is not None:
+        if args.per_l3 < 1:
+            sys.exit("--per-l3 must be 1 or more")
+        topo.per_l3 = args.per_l3
+    slicer = None
+    if args.l3_slices:
+        reason = L3Slices.unavailable()
+        if reason:
+            sys.exit(f"--l3-slices: {reason}")
+        slicer = L3Slices(topo)
     try:
         ks = sorted(parse_cpulist(str(args.cores_per_job)))
     except ValueError:
@@ -619,10 +796,13 @@ def cmd_sweep(args):
     if not ks or ks[0] < 1 or ks[-1] > len(topo.cpus):
         sys.exit(f"--cores-per-job must be between 1 and {len(topo.cpus)}")
     counts_for = {}
+    capped = []
     for k in ks:
-        maxn = max(1, len(topo.cpus) // k)
+        maxn = topo.capacity(k) if topo.per_l3 else max(1, len(topo.cpus) // k)
         if args.counts:
-            counts_for[k] = sorted(n for n in parse_cpulist(args.counts) if len(ks) == 1 or n <= maxn)
+            wanted = parse_cpulist(args.counts)
+            counts_for[k] = sorted(n for n in wanted if (len(ks) == 1 and not topo.per_l3) or n <= maxn)
+            capped += [(k, n) for n in sorted(wanted - set(counts_for[k])) if topo.per_l3]
         else:
             counts_for[k] = default_counts(topo, k, compact=len(ks) > 1)
     layouts = [l.strip() for l in args.layouts.split(",") if l.strip()]
@@ -637,7 +817,7 @@ def cmd_sweep(args):
         os.makedirs(os.path.join(out_dir, sub), exist_ok=True)
     results_path = os.path.join(out_dir, "results.json")
 
-    plan, identical = [], []
+    plan, identical, unsliceable = [], [], []
     for rep in range(args.repeat):
         for k in ks:
             plan.append((k, "packed" if "packed" in layouts or "spread" in layouts else layouts[0], 1, rep))
@@ -654,6 +834,28 @@ def cmd_sweep(args):
                         continue
                     seen[key] = layout
                     plan.append((k, layout, n, rep))
+                if not slicer:
+                    continue
+                for layout in layouts:          # the same placements again, each copy with its own L3 part
+                    if layout == "os":
+                        continue
+                    slots = topo.slots(n, k, layout)
+                    if topo.copies_per_l3(slots) < 2:
+                        continue                # no L3 is shared: nothing to slice
+                    key = ("sliced", frozenset(frozenset(sl) for sl in slots))
+                    if key in seen:
+                        if rep == 0:
+                            identical.append({"k": k, "n": n, "layout": layout + "-sliced",
+                                              "same_as": seen[key]})
+                        continue
+                    try:
+                        slicer.plan(slots)
+                    except ValueError as e:
+                        if rep == 0:
+                            unsliceable.append(f"{layout} {n} copies: {e}")
+                        continue
+                    seen[key] = layout + "-sliced"
+                    plan.append((k, layout + "-sliced", n, rep))
 
     print(f"cpu-opt sweep: {cmd}")
     print(f"  machine : {topo.model}; {len(topo.sockets)} socket(s), {topo.physical_cores()} cores, "
@@ -662,6 +864,15 @@ def cmd_sweep(args):
           + (" — one hardware thread per core (--smt to use all)" if topo.no_smt else "")
           + (" — both hardware threads of each core (--smt)" if topo.smt else "")
           + (f" (CPUs {fmt_cpulist(topo.cpus)})" if topo.only_sockets or topo.no_smt else ""))
+    if topo.per_l3:
+        print(f"  per L3  : at most {plural(topo.per_l3, 'copy').replace('copys', 'copies')} per L3 group "
+              f"(--per-l3), so at most {topo.capacity(ks[0])} copies"
+              + (f"; left out: {', '.join(str(n) for _, n in capped)} copies" if capped else ""))
+    if slicer:
+        print(f"  L3 slice: shared-L3 runs are repeated with each copy given its own equal part of the "
+              f"L3 ({slicer.ways} ways per L3) — layouts marked -sliced")
+        for why in unsliceable:
+            print(f"  no slice: {why}")
     if len(ks) == 1:
         print(f"  plan    : {len(plan)} runs, copies {fmt_counts(counts_for[ks[0]])}, layouts {', '.join(layouts)}, "
               f"{ks[0]} core(s) per copy")
@@ -693,11 +904,22 @@ def cmd_sweep(args):
     baseline_wall = {}
     try:
         for idx, (k, layout, n, rep) in enumerate(plan, 1):
-            slots = topo.slots(n, k, layout)
+            base_layout, is_sliced = sliced(layout)
+            slots = topo.slots(n, k, base_layout)
             tag = f"{layout}_k{k}_n{n}_r{rep}"
-            batch = run_batch(cmd, slots, k, args, perf_events, out_dir, tag, topo)
+            tasks = ways = None
+            if is_sliced:
+                tasks, ways = slicer.create(slots)
+            try:
+                batch = run_batch(cmd, slots, k, args, perf_events, out_dir, tag, topo, tasks)
+            finally:
+                if is_sliced:
+                    slicer.remove()
             batch.update(layout="baseline" if n == 1 else layout, rep=rep,
-                         split_slots=sum(1 for sl in slots if topo.spans(sl) > 1))
+                         split_slots=sum(1 for sl in slots if topo.spans(sl) > 1),
+                         per_l3=topo.copies_per_l3(slots))
+            if ways:
+                batch["l3_ways"] = ways
             data["batches"].append(batch)
             save(results_path, data)
             walls = [x["wall"] for x in batch["instances"] if x["rc"] == 0] or [0.0]
@@ -718,7 +940,7 @@ def cmd_sweep(args):
                 err = (first_error_lines(out_dir, tag, bad[0]["i"], 1) or ["(no error output)"])[0]
                 problem = f"  {failed} FAILED, exit code {bad[0]['rc']}: {err}"
             ktxt = f"k={k:<3}" if len(ks) > 1 else ""
-            print(f"  [{idx:>2}/{len(plan)}] {ktxt}{batch['layout']:<8} n={n:<3} mean wall {statistics.mean(walls):7.2f}s "
+            print(f"  [{idx:>2}/{len(plan)}] {ktxt}{batch['layout']:<13} n={n:<3} mean wall {statistics.mean(walls):7.2f}s "
                   f"{slow:>6}  {f'{freq:.2f} GHz' if freq else '':>9}"
                   f"{problem}")
             if args.cooldown and idx < len(plan):
@@ -797,10 +1019,11 @@ def summarize(batches, identical=()):
             "split": max(b.get("split_slots", 0) for b in bs),
             "busy_cores": mean(x["cpu"] / x["wall"] for x in ok if x["wall"] > 0),
             "cpus_used": bs[0].get("cpus_used"),
+            "per_l3": bs[0].get("per_l3"),
         }
         row["throughput"] = n / wall * 60 if wall else None
         rows.append(row)
-    order = {"baseline": 0, "packed": 1, "spread": 2, "os": 3}
+    order = {"baseline": 0, "packed": 1, "packed-sliced": 1.5, "spread": 2, "spread-sliced": 2.5, "os": 3}
     for x in identical:
         src = next((r for r in rows if r["k"] == x["k"] and r["n"] == x["n"] and r["layout"] == x["same_as"]), None)
         if src and src["ok"]:
@@ -887,7 +1110,12 @@ def recommend(rows):
     if not rows:
         return None
     best = max(rows, key=lambda r: (r["throughput"], not r.get("same_as")))
-    same = [r for r in rows if r["layout"] in (best["layout"], "baseline") and r["k"] == best["k"]]
+    plain = [r for r in rows if not sliced(r["layout"])[1]]
+    if sliced(best["layout"])[1] and plain:     # slicing needs root and setup: only if clearly better
+        best_plain = max(plain, key=lambda r: (r["throughput"], not r.get("same_as")))
+        if best["throughput"] < 1.05 * best_plain["throughput"]:
+            best = best_plain
+    same =[r for r in rows if r["layout"] in (best["layout"], "baseline") and r["k"] == best["k"]]
     knee = min((r for r in same if r["throughput"] >= 0.90 * best["throughput"]), key=lambda r: r["n"])
     return best, knee
 
@@ -936,17 +1164,19 @@ def print_report(data):
     if rec:
         best, knee = rec
         base = bases[best["k"]]
-        layout = best["layout"] if best["layout"] != "baseline" else "spread"
+        layout, best_sliced = sliced(best["layout"] if best["layout"] != "baseline" else "spread")
         print("\nRECOMMENDATION")
-        print(f"  Throughput ({plural(best['k'], 'core')} per copy, {layout} layout):")
+        print(f"  Throughput ({plural(best['k'], 'core')} per copy, {layout} layout"
+              f"{', L3 sliced' if best_sliced else ''}):")
         for r in rows:
             if r["layout"] in (best["layout"], "baseline") and r["k"] == best["k"]:
                 pct = r["throughput"] / best["throughput"]
                 print(f"    {r['n']:>3} copies  {r['throughput']:8.1f} jobs/min  {100 * pct:4.0f}%  "
                       f"{'#' * round(30 * pct)}")
         print(f"  Highest throughput: {best['n']} copies × {plural(best['k'], 'core')}, "
-              f"{layout} layout ({best['n'] * best['k']} cores, each copy {best['wall'] / base['wall']:.2f}× "
-              "slower than alone).")
+              f"{layout} layout{', L3 sliced' if best_sliced else ''} ({best['n'] * best['k']} cores"
+              + (f", at most {best['per_l3']} per L3 group" if best.get("per_l3") else "")
+              + f", each copy {best['wall'] / base['wall']:.2f}× slower than alone).")
         if knee["n"] < best["n"]:
             print(f"  {knee['n']} copies already reach {100 * knee['throughput'] / best['throughput']:.0f}% of that: "
                   f"the other {(best['n'] - knee['n']) * best['k']} cores add little and are better used for "
@@ -970,7 +1200,9 @@ def print_report(data):
         print(f"  Run a job list this way:\n    cpu-opt run --jobs JOBS.txt --slots {best['n']} "
               f"--layout {layout} --cores-per-job {best['k']}"
               + (f" --socket {fmt_cpulist(t['only_sockets'])}" if t.get("only_sockets") else "")
-              + (" --smt" if t.get("smt") else ""))
+              + (" --smt" if t.get("smt") else "")
+              + (f" --per-l3 {t['per_l3']}" if t.get("per_l3") else "")
+              + (" --l3-slices" if best_sliced else ""))
         if best["slots"] and best["slots"][0]:
             print(f"  CPU sets: {'  '.join(best['slots'][:12])}{' ...' if len(best['slots']) > 12 else ''}")
 
@@ -1053,7 +1285,8 @@ def report_k(rows, base, data, legend=True, explained=None):
               "split = copies whose cores span two L3 groups.")
 
     print("\nWHERE THE SLOWDOWN COMES FROM")
-    layouts = [l for l in ("packed", "spread", "os") if any(r["layout"] == l for r in rows)]
+    layouts = [l for l in ("packed", "packed-sliced", "spread", "spread-sliced", "os")
+               if any(r["layout"] == l for r in rows)]
     for layout in layouts:
         measured = [r for r in rows if r["layout"] == layout and not r.get("same_as")]
         if not measured:
@@ -1089,6 +1322,23 @@ def report_k(rows, base, data, legend=True, explained=None):
             else:
                 verdict = "no clear difference" + (" (runs were noisy)" if noise > 0.10 else "")
             print(f"    n={p['n']:<3} packed/spread wall {g:.2f} — {verdict}")
+    pairs = [(p, q) for q in rows if sliced(q["layout"])[1] and not q.get("same_as")
+             for p in rows if p["layout"] == sliced(q["layout"])[0] and p["n"] == q["n"]]
+    slice_wins = slice_loses = 0
+    if pairs:
+        print("\n  shared vs sliced L3 (same cores; sliced = each copy gets its own equal part of the L3):")
+        for p, q in pairs:
+            g = p["wall"] / q["wall"]
+            noise = max(0.10, p["wall_spread"] / 2, q["wall_spread"] / 2)
+            if g > 1 + noise:
+                slice_wins += 1
+                verdict = "sliced is faster: the copies were evicting each other's data from the L3"
+            elif g < 1 - noise:
+                slice_loses += 1
+                verdict = "sliced is slower: a copy needs more than its part; sharing the whole L3 works better"
+            else:
+                verdict = "no clear difference" + (" (runs were noisy)" if noise > 0.10 else "")
+            print(f"    {p['layout']} n={p['n']:<3} shared/sliced wall {g:.2f} — {verdict}")
     worst_m = max((decompose(r, base)[2] for r in rows if r["layout"] != "baseline"), default=1.0)
     print("\n  Conclusion:", end=" ")
     if spread_wins:
@@ -1101,6 +1351,10 @@ def report_k(rows, base, data, legend=True, explained=None):
               "  not help, only running fewer copies at once does. See the throughput curve below.")
     else:
         print("no significant contention between the copies; use all cores.")
+    if slice_wins and not slice_loses:
+        print("  Slicing the L3 helps: give each copy its own part (cpu-opt run --l3-slices).")
+    elif slice_loses and not slice_wins:
+        print("  Slicing the L3 does not help: the copies do better sharing the whole cache.")
 
 
 
@@ -1115,6 +1369,7 @@ def cmd_report(args):
 def cmd_run(args):
     n, layout, k = args.slots, args.layout, args.cores_per_job
     sockets, smt, rec = args.socket, args.smt, None
+    per_l3, l3_slices = args.per_l3, args.l3_slices
     if args.from_results:
         path = args.from_results if args.from_results.endswith(".json") else \
             os.path.join(args.from_results, "results.json")
@@ -1128,13 +1383,22 @@ def cmd_run(args):
             sockets = fmt_cpulist(swept)
         if smt is None:
             smt = bool(saved["topology"].get("smt"))
+        if per_l3 is None:
+            per_l3 = saved["topology"].get("per_l3")
     topo = socket_topology(sockets, smt=bool(smt))
+    if per_l3 is not None:
+        if per_l3 < 1:
+            sys.exit("--per-l3 must be 1 or more")
+        topo.per_l3 = per_l3
     if rec:
         best = rec[0]
         n = n or best["n"]
-        layout = best["layout"] if best["layout"] != "baseline" else "spread"
+        layout, best_sliced = sliced(best["layout"] if best["layout"] != "baseline" else "spread")
+        l3_slices = l3_slices or best_sliced
         k = best["k"]
-    n = n or topo.physical_cores() // k
+    if n and topo.per_l3 and n > topo.capacity(k):
+        sys.exit(f"--slots {n}: with at most {topo.per_l3} per L3 group only {topo.capacity(k)} copies fit")
+    n = n or topo.capacity(k)
     source = open(args.jobs) if args.jobs != "-" else sys.stdin
     with source:
         jobs = [l.rstrip("\n") for l in source if l.strip() and not l.lstrip().startswith("#")]
@@ -1142,12 +1406,34 @@ def cmd_run(args):
         sys.exit("no jobs given")
     slots = topo.slots(n, k, layout)
     env = thread_env(k, args.thread_env)
+    slicer, tasks = None, None
+    if l3_slices:
+        reason = L3Slices.unavailable()
+        if reason:
+            sys.exit(f"--l3-slices: {reason}")
+        slicer = L3Slices(topo)
+        try:
+            tasks, ways = slicer.create(slots)
+        except ValueError as e:
+            sys.exit(f"--l3-slices: {e}")
     print(f"cpu-opt run: {len(jobs)} jobs, {n} at a time, {layout} layout, {k} core(s) each"
           + (f", socket {fmt_cpulist(topo.only_sockets)} only" if topo.only_sockets else "")
           + (", one hardware thread per core" if topo.no_smt else "")
-          + (", using SMT threads" if topo.smt else ""))
+          + (", using SMT threads" if topo.smt else "")
+          + (f", at most {topo.per_l3} per L3 group" if topo.per_l3 else ""))
     if layout != "os":
         print(f"  CPU sets: {'  '.join(fmt_cpulist(s) for s in slots)}")
+    if slicer:
+        print(f"  L3 slices: {slicer.describe(slots, ways)}")
+    try:
+        run_jobs(args, jobs, slots, k, env, topo, tasks)
+    finally:
+        if slicer:
+            slicer.remove()
+
+
+def run_jobs(args, jobs, slots, k, env, topo, tasks):
+    n = len(slots)
     log = open(args.log, "w") if args.log else None
     if log:
         log.write("job\tslot\tcpus\tstart\twall_s\tcpu_s\trc\tcommand\n")
@@ -1160,7 +1446,8 @@ def cmd_run(args):
                 slot = free.pop(0)
                 cpus = slots[slot]
                 p = spawn(["/bin/sh", "-c", expand(cmd, slot=slot, job=j, k=k, cpus=fmt_cpulist(cpus or topo.cpus))],
-                          cpus, env, None if args.show_output else subprocess.DEVNULL, None)
+                          cpus, env, None if args.show_output else subprocess.DEVNULL, None,
+                          tasks[slot] if tasks else None)
                 running[p.pid] = (j, slot, cmd, time.monotonic(), p)
             pid, status, ru = os.wait4(-1, 0)
             if pid not in running:
@@ -1769,6 +2056,8 @@ def cmd_topo(args):
         events, reason = perf_check()
         print("\n" + st.bold("Measurement"))
         print(f"  hardware counters: {'available' if events else reason}")
+        why_not = L3Slices.unavailable()
+        print(f"  L3 cache slicing:  {'available (--l3-slices)' if not why_not else 'no — ' + why_not}")
         for w in environment_warnings(topo):
             print(f"  {st.yellow('note')}: {w}")
     n = min(4, topo.physical_cores())
@@ -1807,6 +2096,11 @@ def main():
                     help="also use the second hardware thread of each core (SMT/Hyper-Threading). By "
                          "default every copy gets whole physical cores")
     sw.add_argument("--no-smt", dest="smt", action="store_false", help="one hardware thread per core (default)")
+    sw.add_argument("--per-l3", type=int, help="at most N copies per L3 group (socket/CCX), so each copy "
+                                               "gets a bigger share of the cache")
+    sw.add_argument("--l3-slices", action="store_true",
+                    help="also run every placement where copies share an L3 with the L3 sliced: each copy "
+                         "gets its own equal part (Intel CAT / AMD L3 QoS; needs root and resctrl)")
     sw.add_argument("--repeat", type=int, default=1, help="repeat the whole sweep R times (default 1)")
     sw.add_argument("--cooldown", type=float, default=2.0, help="seconds of pause between runs (default 2)")
     sw.add_argument("--timeout", type=float, default=0, help="kill a run after this many seconds")
@@ -1836,6 +2130,11 @@ def main():
                          "--from sweep used)")
     rn.add_argument("--no-smt", dest="smt", action="store_const", const=False,
                     help="one hardware thread per core (the default)")
+    rn.add_argument("--per-l3", type=int, help="at most N jobs per L3 group (default: none, or what the "
+                                               "--from sweep used)")
+    rn.add_argument("--l3-slices", action="store_true",
+                    help="give each job sharing an L3 its own equal part of it (Intel CAT / AMD L3 QoS; "
+                         "needs root and resctrl). Taken from --from when the sweep recommends it")
     rn.add_argument("--from", dest="from_results", help="take slots/layout from a sweep's recommendation")
     rn.add_argument("--log", help="write a TSV log of every job")
     rn.add_argument("--show-output", action="store_true", help="let jobs print to the terminal")

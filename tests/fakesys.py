@@ -3,6 +3,9 @@
   python3 tests/fakesys.py /tmp/fake-epyc epyc     # 2 x EPYC 7763, 8 CCDs per socket, SMT, NPS4
   python3 tests/fakesys.py /tmp/fake-hybrid hybrid # Core i9-13900K: P-cores + E-core clusters
   python3 tests/fakesys.py /tmp/fake-snc snc       # Xeon with SNC2: L3 spans 2 NUMA nodes
+  python3 tests/fakesys.py /tmp/fake-cat cat       # 2 x 10 cores like the E5-2660 v2, but with L3 CAT
+                                                   # and a resctrl folder (for --l3-slices); CPUs 0-19
+                                                   # exist here too, so sweeps run on the real cores
   CPU_OPT_SYSROOT=/tmp/fake-epyc ./cpu-opt topo
 """
 import os, sys
@@ -19,17 +22,20 @@ def fmt(cpus):
         out.append(str(cpus[i]) if i == j else f"{cpus[i]}-{cpus[j]}"); i = j + 1
     return ",".join(out)
 
-def build(root, model, vendor, cpus, caches, nodes, node_mem_kb, devices, types=None):
+def build(root, model, vendor, cpus, caches, nodes, node_mem_kb, devices, types=None, flags=""):
     """cpus: {cpu: (pkg, core_id)}; caches: list of (level, type, size, fn cpu->shared set);
     nodes: {node: set}; devices: list of (bdf, class, vendor, root_bus, numa, name)"""
     base = f"{root}/sys/devices/system/cpu"
     w(f"{base}/online", fmt(cpus))
+    # cache ids, numbered per level in order of each cache's first CPU, as Linux does
+    ids = [sorted({min(fn(c)) for c in cpus}) for (_, _, _, fn) in caches]
     for c, (pkg, core) in cpus.items():
         t = f"{base}/cpu{c}/topology"
         w(f"{t}/physical_package_id", pkg); w(f"{t}/core_id", core); w(f"{t}/die_id", 0)
         for i, (lvl, typ, size, fn) in enumerate(caches):
             d = f"{base}/cpu{c}/cache/index{i}"
             w(f"{d}/level", lvl); w(f"{d}/type", typ); w(f"{d}/size", size); w(f"{d}/shared_cpu_list", fmt(fn(c)))
+            w(f"{d}/id", ids[i].index(min(fn(c))))
         f = f"{base}/cpu{c}/cpufreq"
         w(f"{f}/cpuinfo_min_freq", 1500000); w(f"{f}/cpuinfo_max_freq", 3700000)
         w(f"{f}/scaling_governor", "performance"); w(f"{f}/scaling_driver", "acpi-cpufreq")
@@ -40,7 +46,7 @@ def build(root, model, vendor, cpus, caches, nodes, node_mem_kb, devices, types=
         w(f"{d}/meminfo", f"Node {n} MemTotal:       {node_mem_kb} kB\nNode {n} MemFree:        {node_mem_kb // 2} kB")
         dist = [10 if m == n else (12 if cpus[min(nodes[m])][0] == cpus[min(ncpus)][0] else 32) for m in sorted(nodes)]
         w(f"{d}/distance", " ".join(map(str, dist)))
-    w(f"{root}/proc/cpuinfo", f"processor\t: 0\nvendor_id\t: {vendor}\nmodel name\t: {model}\n")
+    w(f"{root}/proc/cpuinfo", f"processor\t: 0\nvendor_id\t: {vendor}\nmodel name\t: {model}\nflags\t\t: fpu sse2 {flags}\n")
     w(f"{root}/proc/meminfo", f"MemTotal:       {node_mem_kb * len(nodes)} kB")
     if types:
         for pmu, kind in (("cpu_core", "P"), ("cpu_atom", "E")):
@@ -87,3 +93,13 @@ elif kind == "snc":     # 1 socket, 8 cores, SNC2: 2 NUMA nodes, L3 spans the wh
     build(root, "Intel(R) Xeon(R) Platinum 8480+", "GenuineIntel", cpus,
           [(1, "Data", "48K", one), (2, "Unified", "2048K", one), (3, "Unified", "107520K", lambda c: set(range(8)))],
           {0: set(range(4)), 1: set(range(4, 8))}, 32 * 1024 * 1024, [])
+elif kind == "cat":     # like the 2 x E5-2660 v2 (CPUs 0-19, one 25 MB L3 per socket) but with L3 CAT
+    cpus = {c: (c // 10, c % 10) for c in range(20)}
+    one = lambda c: {c}
+    sock = lambda c: set(range(c // 10 * 10, c // 10 * 10 + 10))
+    build(root, "Intel(R) Xeon(R) CPU E5-2660 v2 @ 2.20GHz (simulated with CAT)", "GenuineIntel", cpus,
+          [(1, "Data", "32K", one), (1, "Instruction", "32K", one), (2, "Unified", "256K", one), (3, "Unified", "25600K", sock)],
+          {0: set(range(20))}, 64 * 1024 * 1024, [], flags="cat_l3 rdt_a")
+    r = f"{root}/sys/fs/resctrl"
+    w(f"{r}/info/L3/cbm_mask", "fffff"); w(f"{r}/info/L3/min_cbm_bits", 1); w(f"{r}/info/L3/num_closids", 16)
+    w(f"{r}/info/last_cmd_status", "ok"); w(f"{r}/schemata", "L3:0=fffff;1=fffff"); w(f"{r}/tasks", "")
