@@ -163,7 +163,9 @@ L3 groups (e.g. 5 × 4 cores on two 10-core sockets) are marked `split`.
 ```
 
 In the command, `{i}` is replaced by the copy number, `{n}` by the number of copies, `{k}` by the cores
-per copy and `{cpus}` by the copy's CPU list, e.g. `cpu-opt sweep -- ./sim --seed {i} --out out{i}.dat`. Use a representative input
+per copy and `{cpus}` by the copy's CPU list, e.g. `cpu-opt sweep -- ./sim --seed {i} --out out{i}.dat`.
+Arguments reach the program exactly as given (spaces, `$`, `*` included). For pipes or redirections, give
+the whole command as one quoted string, which runs in the shell: `cpu-opt sweep -- './sim {i} > out{i}.txt'`. Use a representative input
 that takes a few seconds or more. Very short runs are dominated by start-up and frequency noise.
 
 Results go to `cpu-opt-results/<timestamp>/results.json`; `cpu-opt report <dir>` prints the analysis again.

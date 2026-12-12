@@ -608,7 +608,9 @@ def socket_topology(spec, smt=False):
 def cmd_sweep(args):
     if not args.command:
         sys.exit("cpu-opt sweep: give the command after --, e.g. cpu-opt sweep -- ./myjob input.dat")
-    cmd = " ".join(args.command) if len(args.command) > 1 else args.command[0]
+    # Several arguments: quote each, so spaces and shell characters reach the program as given.
+    # One argument: a shell command line, so pipes, redirections and ';' work.
+    cmd = shlex.join(args.command) if len(args.command) > 1 else args.command[0]
     topo = socket_topology(args.socket, smt=args.smt)
     try:
         ks = sorted(parse_cpulist(str(args.cores_per_job)))
@@ -1790,7 +1792,8 @@ def main():
                         description="Runs CMD alone, then n copies at once in each layout, and attributes "
                                     "the slowdown to clock frequency, shared cache/memory, or waiting. "
                                     "In CMD, {i} is the copy number, {n} the number of copies, {k} the "
-                                    "cores per copy and {cpus} the copy's CPU list.")
+                                    "cores per copy and {cpus} the copy's CPU list. Arguments are passed as given; "
+                                    "a single quoted argument runs as a shell command line (pipes, >).")
     sw.add_argument("--counts", help="numbers of copies as a list, e.g. 1,2,4,8-10 (default: 1,2,4,.. "
                                      "per-L3, all cores)")
     sw.add_argument("--layouts", default="packed,spread",
