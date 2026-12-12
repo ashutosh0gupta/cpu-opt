@@ -344,15 +344,7 @@ class L3Slices:
         self.groups = []
 
     def cache_id(self, cpu):
-        base = f"{SYS_CPU}/cpu{cpu}/cache"
-        for idx in sorted(os.listdir(base)) if os.path.isdir(base) else []:
-            if read(f"{base}/{idx}/level") == "3":
-                cid = read(f"{base}/{idx}/id")
-                if cid and cid.isdigit():
-                    return int(cid)
-        full = self.topo.full                          # no id file: resctrl numbers L3s in order
-        pos = full.domain_of(cpu)
-        return self.ids[pos] if pos < len(self.ids) else pos
+        return l3_cache_id(cpu, self.topo, self.ids)
 
     def l3_mb(self, cpu):
         for c in cpu_caches(cpu):
@@ -434,6 +426,126 @@ class L3Slices:
             out.append(f"{plural(len(cpus), 'copy').replace('copys', 'copies')} × {w} of {self.ways} ways"
                        + (f" (~{mb * w / self.ways:.1f} MB)" if mb else ""))
         return ", ".join(out)
+
+
+def l3_cache_id(cpu, topo, ids):
+    """The id resctrl uses for this CPU's L3 cache."""
+    base = f"{SYS_CPU}/cpu{cpu}/cache"
+    for idx in sorted(os.listdir(base)) if os.path.isdir(base) else []:
+        if read(f"{base}/{idx}/level") == "3":
+            cid = read(f"{base}/{idx}/id")
+            if cid and cid.isdigit():
+                return int(cid)
+    pos = topo.full.domain_of(cpu)                     # no id file: resctrl numbers L3s in order
+    return ids[pos] if pos < len(ids) else pos
+
+
+def l3_masks(path):
+    """{cache id: way mask} from the L3 line of a resctrl group's schemata file."""
+    line = next((l.strip() for l in (read(f"{path}/schemata", "") or "").splitlines()
+                 if l.strip().startswith("L3:")), "L3:")
+    return {int(a): int(b, 16) for a, b in (part.split("=") for part in line[3:].split(";") if "=" in part)}
+
+
+class RootSlices:
+    """L3 slices that root set up per CPU with resctrl: a group's cpus_list gives the cores, its
+    schemata the cache ways. Every program on those cores that root has not put in a group itself
+    uses that slice. Readable by everyone."""
+
+    @classmethod
+    def read(cls, topo):
+        """None unless some of topo's CPUs are limited to part of their L3."""
+        info = f"{RESCTRL}/info/L3"
+        if not os.path.isdir(info):
+            return None
+        self = cls()
+        self.full = int(read(f"{info}/cbm_mask", "0") or "0", 16)
+        if not self.full:
+            return None
+        self.shift = (self.full & -self.full).bit_length() - 1
+        self.ways = bin(self.full).count("1")
+        default = l3_masks(RESCTRL)
+        groups = {}
+        for name in sorted(os.listdir(RESCTRL)):
+            path = f"{RESCTRL}/{name}"
+            if name in ("info", "mon_groups", "mon_data") or name.startswith("cpu-opt-") or not os.path.isdir(path):
+                continue
+            cpus = parse_cpulist(read(f"{path}/cpus_list", "") or "")
+            if cpus:
+                groups[name] = (cpus, l3_masks(path))
+        self.cpu = {}                                   # cpu -> (group, cache id, mask)
+        for c in topo.cpus:
+            cid = l3_cache_id(c, topo, list(default))
+            name, masks = next(((g, m) for g, (cs, m) in groups.items() if c in cs), ("default group", default))
+            self.cpu[c] = (name, cid, masks.get(cid, self.full))
+        if all(m == self.full for _, _, m in self.cpu.values()):
+            return None
+        self.l3_kb = {}
+        for c in topo.cpus:
+            self.l3_kb[c] = next((size for lvl, _, size, _ in cpu_caches(c) if lvl == 3), None)
+        return self
+
+    def ways_text(self, mask, cpu):
+        bits = [b - self.shift for b in range(mask.bit_length()) if mask >> b & 1]
+        if not bits or mask == self.full:
+            return "whole L3"
+        rng = f"way {bits[0]}" if len(bits) == 1 else (f"ways {bits[0]}-{bits[-1]}" if bits[-1] - bits[0] + 1 == len(bits)
+                                                     else "ways " + ",".join(map(str, bits)))
+        kb = self.l3_kb.get(cpu)
+        return f"{len(bits)} of {self.ways} ways ({rng}" + (f", ~{kb * len(bits) / self.ways / 1024:.1f} MB)" if kb else ")")
+
+    def label(self, cpu):
+        """The slice a program on this CPU uses; the same group in another L3 is another slice."""
+        name, cid, mask = self.cpu[cpu]
+        several = len({i for _, i, _ in self.cpu.values()}) > 1
+        if mask == self.full:
+            return f"whole L3 {cid}" if several else "whole L3"
+        return name + (f" in L3 {cid}" if several else "")
+
+    def groups(self):
+        """[(label, cpus, text)] for each group that limits some of the CPUs."""
+        by = defaultdict(list)
+        for c in sorted(self.cpu):
+            name, cid, mask = self.cpu[c]
+            if mask != self.full:
+                by[name].append(c)
+        out = []
+        for name, cpus in by.items():
+            per_l3 = {}
+            for c in cpus:
+                per_l3.setdefault(self.ways_text(self.cpu[c][2], c), []).append(self.cpu[c][1])
+            text = "; ".join(w + (f" in L3 {','.join(map(str, sorted(set(ids))))}" if len(per_l3) > 1 else "")
+                             for w, ids in per_l3.items())
+            out.append((name, cpus, text))
+        return out
+
+    def lines(self):
+        unsliced = [c for c in sorted(self.cpu) if self.cpu[c][2] == self.full]
+        out = [f"{name}: CPUs {fmt_cpulist(cpus)} — {text}" for name, cpus, text in self.groups()]
+        if unsliced:
+            out.append(f"CPUs {fmt_cpulist(unsliced)} — whole L3")
+        return out
+
+    def slot_labels(self, slots):
+        """Each slot's slice: a group name, 'whole L3', several names joined by '+', or None (unpinned)."""
+        return [" + ".join(sorted({self.label(c) for c in sl})) if sl else None for sl in slots]
+
+    def slots_text(self, slots):
+        by = defaultdict(list)
+        for sl, lab in zip(slots, self.slot_labels(slots)):
+            by[lab].append(sl)
+        parts = []
+        for lab, sls in by.items():
+            if lab is None:
+                parts.append("unpinned jobs move between the slices")
+                continue
+            what = plural(len(sls), "job") + " (CPUs " + " ".join(fmt_cpulist(sl) for sl in sls) + ")"
+            parts.append(f"{lab}: {what}" + (" — spans two slices" if "+" in lab else "")
+                         + (", sharing it" if len(sls) > 1 and not lab.startswith("whole L3") else ""))
+        return "; ".join(parts)
+
+    def as_dict(self):
+        return {name: {"cpus": fmt_cpulist(cpus), "ways": text} for name, cpus, text in self.groups()}
 
 
 def sliced(layout):
@@ -893,6 +1005,14 @@ def cmd_sweep(args):
         print(f"  threads : {'/'.join(v for v in THREAD_VARS[:3])}/... set to the cores per copy "
               "(disable with --no-thread-env)")
     warnings = environment_warnings(topo)
+    root_slices = RootSlices.read(topo)
+    if root_slices:
+        warnings.append("Root has sliced the L3 cache by CPU (resctrl): every run, including the one copy "
+                        "alone, gets only its cores' slice, so this sweep measures copies inside those slices, "
+                        "not the cost of sharing the whole cache."
+                        + (" Runs marked -sliced use cpu-opt's own slices instead." if slicer else ""))
+        for line in root_slices.lines():
+            print(f"  L3 root : {line}")
     for w in warnings:
         print(f"  note    : {w}")
     print(f"  results : {results_path}\n")
@@ -900,6 +1020,7 @@ def cmd_sweep(args):
     data = {"version": 1, "command": cmd, "cores_per_job": ks, "layouts": layouts, "identical": identical,
             "topology": topo.describe(), "perf_events": perf_events, "perf_reason": perf_reason,
             "warnings": warnings, "started": time.strftime("%Y-%m-%d %H:%M:%S"),
+            "root_slices": root_slices.as_dict() if root_slices else None,
             "batches": []}
     baseline_wall = {}
     try:
@@ -920,6 +1041,8 @@ def cmd_sweep(args):
                          per_l3=topo.copies_per_l3(slots))
             if ways:
                 batch["l3_ways"] = ways
+            if root_slices and not is_sliced:
+                batch["root_slices"] = root_slices.slot_labels(slots)
             data["batches"].append(batch)
             save(results_path, data)
             walls = [x["wall"] for x in batch["instances"] if x["rc"] == 0] or [0.0]
@@ -1134,6 +1257,8 @@ def print_report(data):
           + (f" (only socket {fmt_cpulist(t['only_sockets'])})" if t.get("only_sockets") else "")
           + (" (one hardware thread per core)" if t.get("no_smt") else "")
           + (" (with SMT threads)" if t.get("smt") else ""))
+    for name, g in (data.get("root_slices") or {}).items():
+        print(f"L3 slice: {name}: CPUs {g['cpus']} — {g['ways']} (set by root; every run used these)")
     if not data.get("perf_events"):
         print(f"Counters: none ({data.get('perf_reason')}). IPC/LLC columns are empty; the cache/memory "
               "factor is inferred.")
@@ -1425,6 +1550,10 @@ def cmd_run(args):
         print(f"  CPU sets: {'  '.join(fmt_cpulist(s) for s in slots)}")
     if slicer:
         print(f"  L3 slices: {slicer.describe(slots, ways)}")
+    else:
+        root_slices = RootSlices.read(topo)
+        if root_slices:
+            print(f"  L3 slices (set by root): {root_slices.slots_text(slots)}")
     try:
         run_jobs(args, jobs, slots, k, env, topo, tasks)
     finally:
@@ -2047,7 +2176,11 @@ def cmd_topo(args):
     topo = Topology()
     view = SystemView(topo)
     if args.json:
-        print(json.dumps(view.as_dict(), indent=1))
+        d = view.as_dict()
+        root_slices = RootSlices.read(topo)
+        if root_slices:
+            d["l3_slices"] = root_slices.as_dict()
+        print(json.dumps(d, indent=1))
         return
     st = Style(sys.stdout.isatty() and not os.environ.get("NO_COLOR"))
     width = shutil.get_terminal_size((100, 24)).columns
@@ -2060,6 +2193,11 @@ def cmd_topo(args):
         print(f"  L3 cache slicing:  {'available (--l3-slices)' if not why_not else 'no — ' + why_not}")
         for w in environment_warnings(topo):
             print(f"  {st.yellow('note')}: {w}")
+    root_slices = RootSlices.read(topo)
+    if root_slices:
+        print("\n" + st.bold("L3 slices") + st.dim("  (set by root with resctrl; programs on these CPUs use them)"))
+        for line in root_slices.lines():
+            print(f"  {line}")
     n = min(4, topo.physical_cores())
     pick = Topology(smt=False) if topo.smt else topo        # sweep/run default: no SMT siblings
     print("\n" + st.bold("Placement") + st.dim(f"  (what cpu-opt sweep/run use for {n} copies)"))

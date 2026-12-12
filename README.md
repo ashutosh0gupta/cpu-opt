@@ -212,6 +212,37 @@ Copies that share an L3 cache can evict each other's data. There are two ways to
 `tests/fakesys.py ... cat` builds a simulated machine with a resctrl folder, to try `--l3-slices` without
 the hardware (the copies run on the real cores; the cache is not actually sliced).
 
+### Slices set by root
+
+`--l3-slices` needs root every time. Instead, an admin can slice the L3 once, per core, and then
+everyone's programs on those cores use the slices: no root and no options needed, only pinning, which
+`cpu-opt run` does anyway. For example, 2 cores per socket share 4 of 20 ways:
+
+```bash
+sudo mount -t resctrl resctrl /sys/fs/resctrl
+cd /sys/fs/resctrl
+for j in 0 1 2 3 4; do
+  sudo mkdir slice$j
+  m=$(printf %x $(( 0xf << (4*j) )))
+  echo "L3:0=$m;1=$m" | sudo tee slice$j/schemata                                     # ways 4j..4j+3
+  echo "$((2*j)),$((2*j+1)),$((10+2*j)),$((11+2*j))" | sudo tee slice$j/cpus_list     # their cores
+done
+```
+
+The slices apply to everything that runs on those cores, and disappear at reboot (put the setup in a
+boot script). Keep both hardware threads of a core in the same slice.
+
+cpu-opt reads them without root:
+
+* `topo` lists them (`slice0: CPUs 0-1,10-11 — 4 of 20 ways (ways 0-3, ~5.0 MB)`), also in `--json`.
+* `sweep` prints them and warns that every run, the one copy alone included, used only its cores'
+  slice, so the sweep measures copies inside the slices, not the cost of sharing the whole cache. The
+  slices and each run's slice per copy are saved, and `report` shows them.
+* `run` says which slice each job gets and which jobs share one:
+  `slice0 in L3 0: 2 jobs (CPUs 0 1), sharing it; slice0 in L3 1: 2 jobs (CPUs 10 11), sharing it`.
+
+`tests/fakesys.py ... cat-sliced` builds this setup on a simulated machine.
+
 ## Running jobs
 
 `run` executes one shell command per line of a file (`#` lines are skipped), at most `--slots` at a
