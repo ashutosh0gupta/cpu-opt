@@ -151,6 +151,10 @@ L3 groups (e.g. 5 × 4 cores on two 10-core sockets) are marked `split`.
                        OPENBLAS_NUM_THREADS, MKL_NUM_THREADS ... to K (--no-thread-env to keep yours).
                        A list (1,2,4,10) compares job sizes.
 --socket S             use only socket S's CPUs (e.g. 0, or 0,1); see "One socket at a time" below
+--smt                  also use the second hardware thread of each core (SMT/Hyper-Threading). By
+                       default every copy gets whole physical cores: otherwise packed would fill both
+                       threads of every core in an L3 group before moving on, and packed vs spread
+                       would also compare sharing a core, not only sharing an L3
 --repeat R             repeat every run R times (results get steadier)
 --cooldown S           pause between runs (default 2 s)
 --timeout S            kill a run that takes longer
@@ -180,7 +184,7 @@ NUMA node) every socket uses the memory of all sockets. On this machine, 10 `mem
 took 5.6 s with socket 1 idle and 10.1 s with socket 1 running the same program; a cache-bound program
 (`cachechase`) slowed down only 7%. So keep the other sockets idle during a per-socket sweep, and use a
 whole-machine sweep to plan jobs that run on all sockets at once. Unpinned copies (`--layouts os`) also
-stay on the chosen socket.
+stay on the chosen socket. `--socket` and `--smt` are saved with the results, and `run --from` uses them.
 
 ## Running jobs
 
@@ -188,7 +192,7 @@ stay on the chosen socket.
 time. Each job is pinned to its own CPU set and the next job starts as soon as a slot is free.
 
 ```bash
-cpu-opt run --jobs jobs.txt --slots 10 --layout spread [--cores-per-job K] [--socket N] [--log jobs.tsv]
+cpu-opt run --jobs jobs.txt --slots 10 --layout spread [--cores-per-job K] [--socket N] [--smt] [--log jobs.tsv]
 cpu-opt run --jobs jobs.txt --from cpu-opt-results/20261210-101500    # use a sweep's recommendation
 ```
 

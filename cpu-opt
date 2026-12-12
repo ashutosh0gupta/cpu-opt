@@ -114,19 +114,24 @@ def kill_groups(pids):
 # ----------------------------------------------------------------------------- topology
 
 class Topology:
-    def __init__(self, sockets=None):
-        """sockets: only use the CPUs of these sockets (the rest of the machine stays in self.full)."""
+    def __init__(self, sockets=None, smt=True):
+        """sockets: only use the CPUs of these sockets; smt=False: only the first hardware thread of
+        each physical core. The whole machine stays in self.full."""
         self.cpus = sorted(parse_cpulist(read(f"{SYS_CPU}/online", "")) if SYSROOT
                            else os.sched_getaffinity(0))
-        self.full, self.only_sockets = self, None
-        if sockets is not None:
+        self.full, self.only_sockets, self.no_smt = self, None, False
+        if sockets is not None or not smt:
             self.full = Topology()
+        if sockets is not None:
             missing = sorted(set(sockets) - set(self.full.sockets))
             if missing:
                 raise ValueError(f"no socket {', '.join(map(str, missing))} here (sockets: "
                                  f"{', '.join(map(str, self.full.sockets))})")
             self.only_sockets = sorted(sockets)
             self.cpus = [c for c in self.cpus if self.full.socket[c] in sockets]
+        if not smt:
+            self.no_smt = self.full.smt          # True only if sibling threads were left out
+            self.cpus = [c for c in self.cpus if self.full.is_primary(c)]
         self.socket, self.core_key, l3 = {}, {}, {}
         for c in self.cpus:
             base = f"{SYS_CPU}/cpu{c}/topology"
@@ -246,6 +251,7 @@ class Topology:
             "numa_nodes": {str(k): fmt_cpulist(v) for k, v in self.numa.items()},
             "gpus": detect_gpus(self.full),
             "only_sockets": self.only_sockets,
+            "no_smt": self.no_smt,
         }
 
 
@@ -582,13 +588,14 @@ def save(path, data):
     os.replace(tmp, path)
 
 
-def socket_topology(spec):
-    """Topology limited to the sockets in spec ("0" or "0,1"; None = all). cpu-opt itself is then
-    bound to those CPUs, so unpinned children (layout os) stay there too."""
-    if spec is None:
+def socket_topology(spec, smt=False):
+    """Topology limited to the sockets in spec ("0" or "0,1"; None = all) and, unless smt, to one
+    hardware thread per core. cpu-opt itself is then bound to those CPUs, so unpinned children
+    (layout os) stay there too."""
+    if spec is None and smt:
         return Topology()
     try:
-        topo = Topology(parse_cpulist(str(spec)))
+        topo = Topology(None if spec is None else parse_cpulist(str(spec)), smt=smt)
     except ValueError as e:
         sys.exit(f"--socket: {e}")
     if not topo.cpus:
@@ -602,7 +609,7 @@ def cmd_sweep(args):
     if not args.command:
         sys.exit("cpu-opt sweep: give the command after --, e.g. cpu-opt sweep -- ./myjob input.dat")
     cmd = " ".join(args.command) if len(args.command) > 1 else args.command[0]
-    topo = socket_topology(args.socket)
+    topo = socket_topology(args.socket, smt=args.smt)
     try:
         ks = sorted(parse_cpulist(str(args.cores_per_job)))
     except ValueError:
@@ -649,8 +656,10 @@ def cmd_sweep(args):
     print(f"cpu-opt sweep: {cmd}")
     print(f"  machine : {topo.model}; {len(topo.sockets)} socket(s), {topo.physical_cores()} cores, "
           f"{len(topo.domains)} L3 domain(s)"
-          + (f" — only socket {fmt_cpulist(topo.only_sockets)} (CPUs {fmt_cpulist(topo.cpus)})"
-             if topo.only_sockets else ""))
+          + (f" — only socket {fmt_cpulist(topo.only_sockets)}" if topo.only_sockets else "")
+          + (" — one hardware thread per core (--smt to use all)" if topo.no_smt else "")
+          + (" — both hardware threads of each core (--smt)" if topo.smt else "")
+          + (f" (CPUs {fmt_cpulist(topo.cpus)})" if topo.only_sockets or topo.no_smt else ""))
     if len(ks) == 1:
         print(f"  plan    : {len(plan)} runs, copies {fmt_counts(counts_for[ks[0]])}, layouts {', '.join(layouts)}, "
               f"{ks[0]} core(s) per copy")
@@ -892,7 +901,9 @@ def print_report(data):
     t = data["topology"]
     print(f"Machine : {t['model']}; {t['sockets']} socket(s), {t['physical_cores']} cores, "
           f"L3 domains {' | '.join(t['l3_domains'])}"
-          + (f" (only socket {fmt_cpulist(t['only_sockets'])})" if t.get("only_sockets") else ""))
+          + (f" (only socket {fmt_cpulist(t['only_sockets'])})" if t.get("only_sockets") else "")
+          + (" (one hardware thread per core)" if t.get("no_smt") else "")
+          + (" (with SMT threads)" if t.get("smt") else ""))
     if not data.get("perf_events"):
         print(f"Counters: none ({data.get('perf_reason')}). IPC/LLC columns are empty; the cache/memory "
               "factor is inferred.")
@@ -956,7 +967,8 @@ def print_report(data):
                   + (f" — {sooner:.1f}× sooner per result." if sooner > 1.05 else "."))
         print(f"  Run a job list this way:\n    cpu-opt run --jobs JOBS.txt --slots {best['n']} "
               f"--layout {layout} --cores-per-job {best['k']}"
-              + (f" --socket {fmt_cpulist(t['only_sockets'])}" if t.get("only_sockets") else ""))
+              + (f" --socket {fmt_cpulist(t['only_sockets'])}" if t.get("only_sockets") else "")
+              + (" --smt" if t.get("smt") else ""))
         if best["slots"] and best["slots"][0]:
             print(f"  CPU sets: {'  '.join(best['slots'][:12])}{' ...' if len(best['slots']) > 12 else ''}")
 
@@ -1100,7 +1112,7 @@ def cmd_report(args):
 
 def cmd_run(args):
     n, layout, k = args.slots, args.layout, args.cores_per_job
-    sockets, rec = args.socket, None
+    sockets, smt, rec = args.socket, args.smt, None
     if args.from_results:
         path = args.from_results if args.from_results.endswith(".json") else \
             os.path.join(args.from_results, "results.json")
@@ -1112,7 +1124,9 @@ def cmd_run(args):
         swept = saved["topology"].get("only_sockets")
         if swept and sockets is None:
             sockets = fmt_cpulist(swept)
-    topo = socket_topology(sockets)
+        if smt is None:
+            smt = bool(saved["topology"].get("smt"))
+    topo = socket_topology(sockets, smt=bool(smt))
     if rec:
         best = rec[0]
         n = n or best["n"]
@@ -1127,7 +1141,9 @@ def cmd_run(args):
     slots = topo.slots(n, k, layout)
     env = thread_env(k, args.thread_env)
     print(f"cpu-opt run: {len(jobs)} jobs, {n} at a time, {layout} layout, {k} core(s) each"
-          + (f", socket {fmt_cpulist(topo.only_sockets)} only" if topo.only_sockets else ""))
+          + (f", socket {fmt_cpulist(topo.only_sockets)} only" if topo.only_sockets else "")
+          + (", one hardware thread per core" if topo.no_smt else "")
+          + (", using SMT threads" if topo.smt else ""))
     if layout != "os":
         print(f"  CPU sets: {'  '.join(fmt_cpulist(s) for s in slots)}")
     log = open(args.log, "w") if args.log else None
@@ -1754,9 +1770,10 @@ def cmd_topo(args):
         for w in environment_warnings(topo):
             print(f"  {st.yellow('note')}: {w}")
     n = min(4, topo.physical_cores())
+    pick = Topology(smt=False) if topo.smt else topo        # sweep/run default: no SMT siblings
     print("\n" + st.bold("Placement") + st.dim(f"  (what cpu-opt sweep/run use for {n} copies)"))
     for layout in ("packed", "spread"):
-        print(f"  {layout:<7} {'  '.join(fmt_cpulist(s) for s in topo.slots(n, 1, layout))}")
+        print(f"  {layout:<7} {'  '.join(fmt_cpulist(s) for s in pick.slots(n, 1, layout))}")
 
 
 # ----------------------------------------------------------------------------- main
@@ -1783,6 +1800,10 @@ def main():
                          "each and compares them: few big copies or many small ones")
     sw.add_argument("--socket", help="use only this socket's CPUs, e.g. 0 or 0,1 (default: all). The other "
                                      "sockets should stay idle: they share memory bandwidth")
+    sw.add_argument("--smt", dest="smt", action="store_true",
+                    help="also use the second hardware thread of each core (SMT/Hyper-Threading). By "
+                         "default every copy gets whole physical cores")
+    sw.add_argument("--no-smt", dest="smt", action="store_false", help="one hardware thread per core (default)")
     sw.add_argument("--repeat", type=int, default=1, help="repeat the whole sweep R times (default 1)")
     sw.add_argument("--cooldown", type=float, default=2.0, help="seconds of pause between runs (default 2)")
     sw.add_argument("--timeout", type=float, default=0, help="kill a run after this many seconds")
@@ -1807,6 +1828,11 @@ def main():
     rn.add_argument("--cores-per-job", type=int, default=1)
     rn.add_argument("--socket", help="run only on this socket's CPUs, e.g. 1 (default: all, or the "
                                      "socket a --from sweep used)")
+    rn.add_argument("--smt", dest="smt", action="store_const", const=True, default=None,
+                    help="also use the second hardware thread of each core (default: no, or what the "
+                         "--from sweep used)")
+    rn.add_argument("--no-smt", dest="smt", action="store_const", const=False,
+                    help="one hardware thread per core (the default)")
     rn.add_argument("--from", dest="from_results", help="take slots/layout from a sweep's recommendation")
     rn.add_argument("--log", help="write a TSV log of every job")
     rn.add_argument("--show-output", action="store_true", help="let jobs print to the terminal")
