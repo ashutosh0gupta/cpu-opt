@@ -1836,12 +1836,118 @@ def dimm_slots():
         result.append({"locator": s.get("Locator", "?"), "bank": s.get("Bank Locator", ""),
                        "size": None if empty else size, "type": s.get("Type", ""),
                        "speed": s.get("Configured Memory Speed") or s.get("Configured Clock Speed") or s.get("Speed", ""),
-                       "cpu_tag": int(m.group(1)) if m else None})
+                       "cpu_tag": int(m.group(1)) if m else None, "channel": dimm_channel(s)})
     tags = [r["cpu_tag"] for r in result if r["cpu_tag"] is not None]
     base = min(tags) if tags else 0
     for r in result:
         r["socket"] = r["cpu_tag"] - base if r["cpu_tag"] is not None else None
     return result, None
+
+
+def dimm_channel(s):
+    """The memory channel of a dmidecode slot, from names like 'P0_Node0_Channel1_Dimm0' or 'P1-DIMMB2'."""
+    m = re.search(r"Channel\s*_?([A-Za-z0-9]+?)(?:_|\s|$)", s.get("Bank Locator", ""))
+    if m:
+        return m.group(1)
+    m = re.search(r"(?:DIMM|CHANNEL|Channel)[\s_-]*([A-Z])\d*\b", s.get("Locator", ""))
+    return m.group(1) if m else None
+
+
+def peak_bandwidth(slots):
+    """Expected peak memory bandwidth per socket from the memory slots: channels in use × MT/s × 8 bytes.
+    Returns {socket: dict}; a socket whose channels cannot be told from the slot names has peak None."""
+    out = {}
+    by_socket = defaultdict(list)
+    for s in slots:
+        by_socket[s["socket"]].append(s)
+    for sock, ss in by_socket.items():
+        used = [s for s in ss if s["size"]]
+        speeds = [int(m.group(1)) for s in used for m in [re.match(r"(\d+)", s["speed"] or "")] if m]
+        chans = {s["channel"] for s in ss}
+        known = None not in chans
+        used_ch = {s["channel"] for s in used}
+        speed = min(speeds) if speeds else None
+        out[sock] = {"dimms": len(used), "slots": len(ss), "speed_mts": speed,
+                     "channels": len(chans) if known else None, "channels_used": len(used_ch) if known else None,
+                     "peak_gbs": round(len(used_ch) * speed * 8 / 1000, 1) if known and speed and used else None}
+    return out
+
+
+def copy_bandwidth(cpus, seconds=0.5, mb=64):
+    """Memory bandwidth with one process per CPU, all copying blocks of mb MB at once.
+    Returns GB/s summed over the CPUs, counting bytes read plus bytes written."""
+    n = mb << 20
+    ready_r, ready_w = os.pipe()
+    go_r, go_w = os.pipe()
+    res_r, res_w = os.pipe()
+    pids = []
+    for cpu in cpus:
+        pid = os.fork()
+        if pid == 0:
+            try:
+                os.close(ready_r), os.close(go_w), os.close(res_r)
+                os.sched_setaffinity(0, {cpu})
+                src, dst = bytearray(b"\1") * n, bytearray(n)
+                ms, md = memoryview(src), memoryview(dst)
+                md[:] = ms
+                os.write(ready_w, b"r")
+                os.read(go_r, 1)                    # returns when the parent closes go_w: all start together
+                copies, t0 = 0, time.perf_counter()
+                while True:
+                    md[:] = ms
+                    copies += 1
+                    t1 = time.perf_counter()
+                    if t1 - t0 >= seconds:
+                        break
+                os.write(res_w, f"{2 * n * copies / (t1 - t0)}\n".encode())
+            finally:
+                os._exit(0)
+        pids.append(pid)
+    os.close(ready_w), os.close(go_r), os.close(res_w)
+    got = 0
+    while got < len(cpus):
+        b = os.read(ready_r, len(cpus) - got)
+        if not b:
+            break
+        got += len(b)
+    os.close(go_w)
+    out = b""
+    while True:
+        b = os.read(res_r, 4096)
+        if not b:
+            break
+        out += b
+    for pid in pids:
+        os.waitpid(pid, 0)
+    os.close(ready_r), os.close(res_r)
+    rates = [float(x) for x in out.split()]
+    return sum(rates) / 1e9 if len(rates) == len(cpus) else None
+
+
+def measure_bandwidth(topo, view):
+    """Copy bandwidth per socket with 1 core and with all its cores, and with all sockets at once."""
+    pick = Topology(smt=False) if topo.smt else topo
+    pick_cpus = [c for c in pick.cpus if c in set(topo.cpus)]
+    l3_mb = max((kb for c in topo.cpus for lv, _, kb, _ in view.caches.get(c, []) if lv == 3), default=0) / 1024
+    mb = max(64, int(4 * l3_mb))
+    avail_kb = 0
+    for line in (read("/proc/meminfo", "") or "").splitlines():
+        if line.startswith("MemAvailable:"):
+            avail_kb = int(line.split()[1])
+    if avail_kb and 2 * mb * 1024 * len(pick_cpus) > avail_kb / 4:
+        mb = int(avail_kb / 4 / 1024 / 2 / len(pick_cpus))
+        if mb < 2 * l3_mb or mb < 16:
+            return None, "not enough free memory to measure"
+    rows = []
+    sockets = sorted({topo.socket[c] for c in pick_cpus})
+    for s in sockets:
+        cs = [c for c in pick_cpus if topo.socket[c] == s]
+        rows.append({"socket": s, "cores": len(cs), "one_core": copy_bandwidth(cs[:1], mb=mb),
+                     "all_cores": copy_bandwidth(cs, mb=mb) if len(cs) > 1 else None})
+    if len(sockets) > 1:
+        rows.append({"socket": None, "cores": len(pick_cpus), "one_core": None,
+                     "all_cores": copy_bandwidth(pick_cpus, mb=mb)})
+    return {"block_mb": mb, "rows": rows}, None
 
 
 class Level:
@@ -2170,6 +2276,62 @@ def print_system(view, st, width):
             items = [(s["locator"] + ":" + (s["size"].replace(" ", "") if s["size"] else st.dim("empty")))
                      for s in by_socket[sock]]
             print(f"  {('socket ' + str(sock)) if sock is not None else 'other':<9} " + "  ".join(items))
+        print_peaks(peak_bandwidth(slots), st)
+
+
+def print_peaks(peaks, st):
+    """Expected peak bandwidth lines, one per socket, and a note when sockets differ."""
+    for sock in sorted(peaks, key=lambda x: (x is None, x)):
+        p = peaks[sock]
+        name = f"socket {sock}" if sock is not None else "other"
+        if p["peak_gbs"]:
+            print(f"  {name:<9} expected peak {p['peak_gbs']:.1f} GB/s: {p['channels_used']} of {p['channels']} "
+                  f"channels used × {p['speed_mts']} MT/s × 8 bytes")
+        elif p["dimms"] and p["speed_mts"]:
+            print(f"  {name:<9} {plural(p['dimms'], 'DIMM')} at {p['speed_mts']} MT/s; "
+                  + st.dim("channels unknown from the slot names, so no expected peak"))
+    known = {k: v["peak_gbs"] for k, v in peaks.items() if k is not None and v["peak_gbs"]}
+    if len(known) > 1 and min(known.values()) < 0.9 * max(known.values()):
+        lo = min(known, key=known.get)
+        print(f"  {st.yellow('note')}: socket {lo} can move less data than the others: put DIMMs in its "
+              "empty channels (one per channel first) to even them out")
+
+
+def print_bandwidth(bw, why, peaks, st):
+    print("\n" + st.bold("Memory bandwidth") + st.dim(f"  (measured: each core copies {bw['block_mb'] if bw else 64} MB blocks; "
+                                                    "GB/s counts bytes read + written)"))
+    if bw is None:
+        print("  " + st.dim(why))
+        return
+    has_peak = bool(peaks) and any(p["peak_gbs"] for p in peaks.values())
+    print(st.dim(f"  {'':<12}{'1 core':>9}{'all cores':>12}{'per core':>11}"
+                 + (f"{'expected peak':>16}" if has_peak else "")))
+    for r in bw["rows"]:
+        name = f"socket {r['socket']}" if r["socket"] is not None else "all sockets"
+        one = f"{r['one_core']:.1f}" if r["one_core"] else "-"
+        alln = f"{r['all_cores']:.1f}" if r["all_cores"] else "-"
+        per = f"{r['all_cores'] / r['cores']:.1f}" if r["all_cores"] else "-"
+        if r["socket"] is None:
+            pk = [p["peak_gbs"] for k, p in (peaks or {}).items() if k is not None]
+            peak = sum(pk) if pk and all(pk) else None
+        else:
+            peak = ((peaks or {}).get(r["socket"]) or {}).get("peak_gbs")
+        print(f"  {name:<12}{one:>9}{alln:>12}{per:>11}"
+              + (f"{(f'{peak:.1f}' if peak else '-'):>16}" if has_peak else "")
+              + st.dim(f"   ({plural(r['cores'], 'core')})"))
+    socks = [r for r in bw["rows"] if r["socket"] is not None and r["all_cores"]]
+    if len(socks) > 1:
+        hi = max(socks, key=lambda r: r["all_cores"])
+        lo = min(socks, key=lambda r: r["all_cores"])
+        if lo["all_cores"] < 0.85 * hi["all_cores"]:
+            print(f"  {st.yellow('note')}: socket {lo['socket']} gets {1 - lo['all_cores'] / hi['all_cores']:.0%} "
+                  f"less bandwidth than socket {hi['socket']}: memory-bound jobs run slower there. "
+                  "Unequal memory per socket (DIMMs, channels) is the usual cause"
+                  + ("; sudo cpu-opt topo lists them" if not has_peak else ""))
+    if not peaks:
+        print("  " + st.dim("expected peak needs the memory slots: run as root (sudo cpu-opt topo --bandwidth)"))
+    print("  " + st.dim(("a copy loop gets well below the peak, which counts every channel busy all the time; "
+                         if has_peak else "") + "programs running at the same time lower these numbers"))
 
 
 def cmd_topo(args):
@@ -2180,6 +2342,11 @@ def cmd_topo(args):
         root_slices = RootSlices.read(topo)
         if root_slices:
             d["l3_slices"] = root_slices.as_dict()
+        slots, _ = dimm_slots()
+        if slots:
+            d["memory_peak"] = {str(k): v for k, v in peak_bandwidth(slots).items()}
+        if args.bandwidth and not SYSROOT:
+            d["memory_bandwidth"], _ = measure_bandwidth(topo, view)
         print(json.dumps(d, indent=1))
         return
     st = Style(sys.stdout.isatty() and not os.environ.get("NO_COLOR"))
@@ -2191,6 +2358,8 @@ def cmd_topo(args):
         print(f"  hardware counters: {'available' if events else reason}")
         why_not = L3Slices.unavailable()
         print(f"  L3 cache slicing:  {'available (--l3-slices)' if not why_not else 'no — ' + why_not}")
+        if not args.bandwidth:
+            print(f"  memory bandwidth:  cpu-opt topo --bandwidth measures it (a few seconds, uses all cores)")
         for w in environment_warnings(topo):
             print(f"  {st.yellow('note')}: {w}")
     root_slices = RootSlices.read(topo)
@@ -2203,6 +2372,10 @@ def cmd_topo(args):
     print("\n" + st.bold("Placement") + st.dim(f"  (what cpu-opt sweep/run use for {n} copies)"))
     for layout in ("packed", "spread"):
         print(f"  {layout:<7} {'  '.join(fmt_cpulist(s) for s in pick.slots(n, 1, layout))}")
+    if args.bandwidth:
+        bw, why = (None, "not available in a simulated system") if SYSROOT else measure_bandwidth(topo, view)
+        slots, _ = dimm_slots()
+        print_bandwidth(bw, why, peak_bandwidth(slots) if slots else None, st)
 
 
 # ----------------------------------------------------------------------------- slices (for root)
@@ -2348,6 +2521,8 @@ def main():
 
     tp = sub.add_parser("topo", help="draw the system: sockets, NUMA nodes, caches, cores, memory, devices")
     tp.add_argument("--json", action="store_true", help="print the topology as JSON")
+    tp.add_argument("--bandwidth", action="store_true",
+                    help="measure memory bandwidth per socket (one core, all cores) and compare with the expected peak")
 
     sw = sub.add_parser("sweep", help="run 1..N copies of a command and explain the slowdown",
                         description="Runs CMD alone, then n copies at once in each layout, and attributes "

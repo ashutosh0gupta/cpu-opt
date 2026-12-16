@@ -6,6 +6,7 @@ pinned to cores in the placement that gives the most throughput. No root needed,
 
 ```bash
 ./cpu-opt topo                                   # draw the system: sockets, caches, cores, memory, devices
+./cpu-opt topo --bandwidth                       # ...and measure memory bandwidth per socket
 ./cpu-opt sweep -- ./myjob input.dat             # measure and explain
 ./cpu-opt run --jobs jobs.txt --from cpu-opt-results/<timestamp>   # run a job list as recommended
 ```
@@ -47,6 +48,28 @@ the same CPUs are merged into one line (here socket = L3):
 Below the tree: the NUMA distance matrix (more than one node), GPU-to-GPU links (several NVIDIA GPUs),
 memory slots (run `sudo cpu-opt topo`: uses dmidecode), whether hardware counters are usable, and the
 CPUs that `sweep`/`run` would pick. `cpu-opt topo --json` prints the same as JSON.
+
+### Memory bandwidth
+
+`cpu-opt topo --bandwidth` measures memory bandwidth for each socket in a few seconds. On each socket it runs one
+core alone and then all cores at once, and finally it runs every socket together. Each core repeatedly copies a
+block much larger than the L3 cache, and the GB/s figures count bytes read plus bytes written. On this machine:
+
+```
+Memory bandwidth  (measured: each core copies 100 MB blocks; GB/s counts bytes read + written)
+                 1 core   all cores   per core
+  socket 0          6.1        23.0        2.3   (10 cores)
+  socket 1          2.9        15.7        1.6   (10 cores)
+  all sockets         -        19.5        1.0   (20 cores)
+  note: socket 1 gets 32% less bandwidth than socket 0: memory-bound jobs run slower there. ...
+```
+
+The expected peak is the number of memory channels in use × the memory speed (MT/s) × 8 bytes. It needs the list
+of memory slots, which only root can read (`sudo cpu-opt topo`). When the slot names show the channel
+(`P1-DIMMA1`, `P0_Node0_Channel0_Dimm0`), topo prints the peak under "Memory slots" and adds an "expected peak"
+column to the table, for example `socket 1  expected peak 25.6 GB/s: 2 of 4 channels used × 1600 MT/s × 8 bytes`.
+A copy loop stays well below the peak. Compare sockets with each other rather than with the peak. Measure on an
+idle machine, because other programs lower the numbers.
 
 Devices (GPUs, NICs, InfiniBand, NVMe, RAID) appear in the group they are attached to. The socket comes
 from the firmware's NUMA information when there is any. Without it (one NUMA node, as on this machine),
